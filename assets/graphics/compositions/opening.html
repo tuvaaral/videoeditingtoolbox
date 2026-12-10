@@ -1,0 +1,108 @@
+<!doctype html>
+<html
+  lang="en"
+  data-resolution="landscape"
+  data-composition-variables='[
+    {"id":"title","type":"string","label":"Title","default":"DOCUMENTARY TITLE"},
+    {"id":"subtitle","type":"string","label":"Subtitle","default":"Location · Year"},
+    {"id":"duration","type":"number","label":"Duration","default":6.5}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: transparent;
+      }
+      #root {
+        width: 100%;
+        height: 100%;
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: "Inter", sans-serif;
+      }
+      .scrim {
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(ellipse at center, rgba(8, 12, 18, 0.42) 0%, rgba(8, 12, 18, 0.12) 60%, rgba(8, 12, 18, 0.55) 100%);
+      }
+      .stack {
+        position: relative;
+        z-index: 2;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        padding: 0 120px;
+      }
+      .title {
+        color: #ffffff;
+        font-size: 108px;
+        font-weight: 700;
+        letter-spacing: 0.22em;
+        padding-left: 0.22em;
+        text-shadow: 0 6px 28px rgba(0, 0, 0, 0.65);
+        line-height: 1.05;
+      }
+      .rule {
+        width: 180px;
+        height: 3px;
+        margin: 26px 0 24px 0;
+        background: linear-gradient(90deg, rgba(125,211,252,0) 0%, #7dd3fc 50%, rgba(125,211,252,0) 100%);
+        transform-origin: center;
+      }
+      .subtitle {
+        color: rgba(241, 245, 249, 0.94);
+        font-family: "Inter", sans-serif;
+        font-size: 30px;
+        font-weight: 500;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        text-shadow: 0 3px 16px rgba(0, 0, 0, 0.75);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="opening" data-start="0" data-duration="6.5" data-width="1920" data-height="1080" data-fps="30000/1001">
+      <div class="scrim" id="scrim"></div>
+      <div class="stack">
+        <div class="title" id="title"></div>
+        <div class="rule" id="rule"></div>
+        <div class="subtitle" id="subtitle"></div>
+      </div>
+    </div>
+    <script>
+      const vars = (window.__hyperframes && window.__hyperframes.getVariables)
+        ? window.__hyperframes.getVariables()
+        : { title: "DOCUMENTARY TITLE", subtitle: "Location · Year", duration: 6.5 };
+      const dur = Number(vars.duration) || 6.5;
+      document.getElementById("root").setAttribute("data-duration", String(dur));
+      document.getElementById("title").textContent = vars.title || "";
+      const subEl = document.getElementById("subtitle");
+      subEl.textContent = vars.subtitle || "";
+      if (!vars.subtitle) {
+        subEl.style.display = "none";
+        document.getElementById("rule").style.display = "none";
+      }
+
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#scrim", { opacity: 0 }, { opacity: 1, duration: 0.8, ease: "power2.out" }, 0);
+      tl.fromTo("#title", { opacity: 0, y: 18 }, { opacity: 1, y: 0, duration: 1.0, ease: "power3.out" }, 0.35);
+      tl.fromTo("#rule", { scaleX: 0, opacity: 0 }, { scaleX: 1, opacity: 1, duration: 0.75, ease: "power2.out" }, 0.75);
+      tl.fromTo("#subtitle", { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.9, ease: "power2.out" }, 1.0);
+      tl.to(["#title", "#rule", "#subtitle", "#scrim"], { opacity: 0, duration: 0.85, ease: "power2.inOut" }, Math.max(2.0, dur - 0.95));
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["opening"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

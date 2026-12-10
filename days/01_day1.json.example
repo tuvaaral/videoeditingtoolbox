@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "unit_id": "day1",
+  "kind": "day",
+  "day_number": 1,
+  "date": "AUG 01",
+  "stage_from": "Start",
+  "stage_to": "Camp One",
+  "day_card": {
+    "segment": "d1_s01_intro",
+    "beat": "b01",
+    "offset_s": 0.4,
+    "duration": 5.0
+  },
+  "segments": [
+    {
+      "id": "d1_s01_intro",
+      "title": "Departure & First Trail",
+      "fade_in_v": true,
+      "fade_out_v": false,
+      "overlays": [
+        {
+          "id": "loc_first_landmark",
+          "type": "landmark_badge",
+          "beat": "b02",
+          "offset_s": 0.5,
+          "duration": 4.0,
+          "label": "First Landmark"
+        }
+      ],
+      "beats": [
+        {
+          "id": "b01",
+          "type": "b_roll",
+          "clip": "c001",
+          "in": 0.5,
+          "out": 7.0,
+          "speed": 1.0,
+          "audio_gain_db": -6.0,
+          "j_cut_s": 0.0,
+          "l_cut_s": 0.0,
+          "crop": null,
+          "note": "Establishing B-roll opener under day card"
+        },
+        {
+          "id": "b02",
+          "type": "a_roll",
+          "clip": "c002",
+          "in": 1.0,
+          "out": 9.5,
+          "speed": 1.0,
+          "audio_gain_db": 0.0,
+          "j_cut_s": 0.4,
+          "l_cut_s": 0.0,
+          "crop": null,
+          "cutaways": [
+            {
+              "at": 2.0,
+              "dur": 3.0,
+              "clip": "c003",
+              "in": 1.0,
+              "speed": 1.0,
+              "ambience_db": -16.0
+            }
+          ],
+          "note": "Opening commentary with mid-sentence B-roll cutaway"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+# Music Credits (CC-BY 4.0)
+
+Copy this file to `assets/music/CREDITS.md` and list every music track used in
+`film.json` so `storyboard.write_youtube_description()` emits complete
+attributions automatically.
+
+1. **Cue 1 (Opening / Scenic Montage)**
+   - Track: "Track Title" by Artist Name
+   - License: Creative Commons Attribution 4.0 (https://creativecommons.org/licenses/by/4.0/)
+   - Artist: https://example.com/artist
+
+2. **Cue 2 (Finale & End Credits)**
+   - Track: "Second Track Title" by Second Artist
+   - License: Creative Commons Attribution 4.0 (https://creativecommons.org/licenses/by/4.0/)
+   - Artist: https://example.com/second-artist

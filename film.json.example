@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "project": "My Documentary Project",
+  "output_slug": "my_documentary",
+  "raw_media_root": "footage",
+  "language": "fi",
+  "whisper_prompt": "Domain-specific place names, gear terms, or speaker names go here.",
+  "youtube_intro": [
+    "My Documentary Project — A short summary of the trip or story.",
+    "",
+    "Toggleable captions (CC) included."
+  ],
+  "thumbnail": {
+    "source": "footage/cover_photo.jpg",
+    "title": "MY DOCUMENTARY",
+    "subtitle": "START → FINISH  ·  3 DAYS",
+    "crop_y_frac": 0.5
+  },
+  "delivery": {
+    "width": 1920,
+    "height": 1080,
+    "fps": "30000/1001",
+    "target_lufs": -14.0,
+    "max_tp_db": -1.0
+  },
+  "target_runtime_min": [
+    15.0,
+    30.0
+  ],
+  "units": [
+    "days/00_opening.json",
+    "days/01_day1.json",
+    "days/09_outro.json"
+  ],
+  "music_cues": [
+    {
+      "id": "cue_1_finale",
+      "label": "Day 1 Finale & Credits",
+      "file": "assets/music/cue1_track.mp3",
+      "credit": "\"Track Title\" by Artist Name — CC-BY 4.0 (https://example.com/)",
+      "start_anchor": {
+        "segment": "d1_s01_intro",
+        "beat": "b01",
+        "edge": "start",
+        "offset_s": 0.0
+      },
+      "end_anchor": {
+        "segment": "outro_main",
+        "beat": "b01",
+        "edge": "end",
+        "offset_s": 0.0
+      },
+      "start_offset_s": 0.0,
+      "fade_in_s": 2.5,
+      "fade_out_s": 3.5,
+      "base_gain_db": -5.5,
+      "duck_gain_db": -15.5,
+      "ambience_duck_db": -5.0,
+      "outro_swell_db": -1.5
+    }
+  ]
+}

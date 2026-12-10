@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "unit_id": "opening",
+  "kind": "opening",
+  "segments": [
+    {
+      "id": "opening_main",
+      "title": "Opening Title",
+      "fade_in_v": true,
+      "fade_out_v": true,
+      "fade_in_dur_s": 0.45,
+      "fade_out_dur_s": 0.45,
+      "overlays": [
+        {
+          "id": "opening",
+          "type": "opening_card",
+          "beat": "b01",
+          "offset_s": 0.0,
+          "duration": 6.5,
+          "title": "MY DOCUMENTARY",
+          "subtitle": "Start → Finish · 3 Days"
+        }
+      ],
+      "beats": [
+        {
+          "id": "b01",
+          "type": "still",
+          "source": "footage/cover_photo.jpg",
+          "duration": 6.5,
+          "note": "Opening hero still behind main title card"
+        }
+      ]
+    }
+  ]
+}

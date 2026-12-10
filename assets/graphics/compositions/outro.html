@@ -1,0 +1,219 @@
+<!doctype html>
+<html
+  lang="en"
+  data-resolution="landscape"
+  data-composition-variables='[
+    {"id":"title","type":"string","label":"Title","default":"END CREDITS"},
+    {"id":"route","type":"string","label":"Subtitle / Route","default":""},
+    {"id":"credit_line","type":"string","label":"Filmmaker Credits","default":"Thanks for watching"},
+    {"id":"music_lines","type":"string","label":"Music Credits (newline separated)","default":""},
+    {"id":"photo_src","type":"string","label":"Optional Photo Path","default":""},
+    {"id":"duration","type":"number","label":"Duration","default":8.0}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #0b0f14;
+      }
+      #root {
+        width: 100%;
+        height: 100%;
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 34%, #16202e 0%, #0b0f14 72%);
+        font-family: "Inter", sans-serif;
+        color: #f8fafc;
+        text-align: center;
+      }
+      #block {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        max-width: 1520px;
+        padding: 0 80px;
+      }
+      .photo-frame {
+        width: 660px;
+        height: 495px;
+        border-radius: 10px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62);
+        background: #0f172a;
+        margin-bottom: 34px;
+      }
+      .photo-frame img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .title {
+        font-family: "Inter", sans-serif;
+        font-size: 62px;
+        font-weight: 700;
+        letter-spacing: 0.2em;
+        padding-left: 0.2em;
+        color: #ffffff;
+        line-height: 1.1;
+      }
+      .route {
+        margin-top: 10px;
+        font-size: 22px;
+        font-weight: 500;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: #93c5fd;
+      }
+      .rule {
+        width: 120px;
+        height: 2px;
+        margin: 24px auto 22px auto;
+        background: rgba(148, 163, 184, 0.35);
+      }
+      .riders {
+        font-size: 24px;
+        font-weight: 500;
+        color: #f8fafc;
+        margin-bottom: 22px;
+        letter-spacing: 0.01em;
+      }
+      .credits-head {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        color: #94a3b8;
+        margin-bottom: 8px;
+      }
+      .credit {
+        font-size: 18px;
+        font-weight: 400;
+        color: rgba(226, 232, 240, 0.86);
+        line-height: 1.6;
+      }
+      .license {
+        margin-top: 6px;
+        font-size: 15px;
+        color: #64748b;
+        letter-spacing: 0.04em;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="outro" data-start="0" data-duration="8.0" data-width="1920" data-height="1080" data-fps="30000/1001">
+      <div id="block">
+        <div class="photo-frame" id="photo-frame">
+          <img id="photo" src="" alt="" />
+        </div>
+        <div class="title" id="title"></div>
+        <div class="route" id="route"></div>
+        <div class="rule" id="rule"></div>
+        <div class="riders" id="credit-line"></div>
+        <div id="music-section">
+          <div class="credits-head">Music</div>
+          <div id="music-list"></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      const vars = (window.__hyperframes && window.__hyperframes.getVariables)
+        ? window.__hyperframes.getVariables()
+        : {
+            title: "END CREDITS",
+            route: "",
+            credit_line: "Thanks for watching",
+            music_lines: "",
+            photo_src: "",
+            duration: 8.0,
+          };
+
+      const dur = Number(vars.duration) || 8.0;
+      document.getElementById("root").setAttribute("data-duration", String(dur));
+
+      // Support either explicit route/credit_line/music_lines or a generic lines array from outro_card beats.
+      const fallbackLines = Array.isArray(vars.lines)
+        ? vars.lines.map((s) => String(s || "").trim()).filter(Boolean)
+        : [];
+
+      const titleText = vars.title || "END CREDITS";
+      const routeText = vars.route !== undefined && vars.route !== ""
+        ? String(vars.route)
+        : (fallbackLines.length >= 1 ? fallbackLines[0] : "");
+      const creditText = vars.credit_line !== undefined && vars.credit_line !== ""
+        ? String(vars.credit_line)
+        : (fallbackLines.length >= 2 ? fallbackLines[1] : "");
+
+      let musicItems = [];
+      if (Array.isArray(vars.music_lines)) {
+        musicItems = vars.music_lines.map((s) => String(s || "").trim()).filter(Boolean);
+      } else if (typeof vars.music_lines === "string" && vars.music_lines.trim()) {
+        musicItems = vars.music_lines.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      } else if (fallbackLines.length >= 3) {
+        musicItems = fallbackLines.slice(2);
+      }
+
+      const photoSrc = String(vars.photo_src || vars.photo || "").trim();
+      const photoFrame = document.getElementById("photo-frame");
+      const photoEl = document.getElementById("photo");
+      if (photoSrc) {
+        photoEl.src = photoSrc;
+        photoFrame.style.display = "block";
+      } else {
+        photoFrame.style.display = "none";
+      }
+
+      document.getElementById("title").textContent = titleText;
+
+      const routeEl = document.getElementById("route");
+      if (routeText) {
+        routeEl.textContent = routeText;
+      } else {
+        routeEl.style.display = "none";
+      }
+
+      const creditEl = document.getElementById("credit-line");
+      if (creditText) {
+        creditEl.textContent = creditText;
+      } else {
+        creditEl.style.display = "none";
+      }
+
+      const musicSection = document.getElementById("music-section");
+      const musicList = document.getElementById("music-list");
+      if (musicItems.length > 0) {
+        for (const line of musicItems) {
+          const div = document.createElement("div");
+          div.className = "credit";
+          div.textContent = line;
+          musicList.appendChild(div);
+        }
+      } else {
+        musicSection.style.display = "none";
+      }
+
+      if (!creditText && musicItems.length === 0) {
+        document.getElementById("rule").style.display = "none";
+      }
+
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#block", { opacity: 0, y: 14 }, { opacity: 1, y: 0, duration: 1.1, ease: "power3.out" }, 0.3);
+      tl.to("#block", { opacity: 0, duration: 1.1, ease: "power2.inOut" }, Math.max(2.0, dur - 1.3));
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["outro"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

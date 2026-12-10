@@ -1,0 +1,109 @@
+<!doctype html>
+<html
+  lang="en"
+  data-resolution="landscape"
+  data-composition-variables='[
+    {"id":"day_label","type":"string","label":"Day Label","default":"DAY 1  ·  AUG 01"},
+    {"id":"route","type":"string","label":"Stage Route","default":"Start → Destination"},
+    {"id":"duration","type":"number","label":"Duration","default":5.0}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: transparent;
+      }
+      #root {
+        width: 100%;
+        height: 100%;
+        position: relative;
+        font-family: "Inter", sans-serif;
+      }
+      .card {
+        position: absolute;
+        top: 64px;
+        left: 72px;
+        display: inline-flex;
+        align-items: stretch;
+        background: rgba(11, 16, 23, 0.74);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 8px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+        overflow: hidden;
+        max-width: 1400px;
+      }
+      .accent {
+        width: 6px;
+        background: #7dd3fc;
+        transform-origin: top;
+      }
+      .content {
+        padding: 18px 32px 20px 26px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .kicker {
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: #93c5fd;
+        line-height: 1.2;
+      }
+      .route {
+        font-family: "Inter", sans-serif;
+        font-size: 40px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: #ffffff;
+        line-height: 1.15;
+        white-space: nowrap;
+      }
+      .route.compact {
+        font-size: 33px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="day_stage" data-start="0" data-duration="5.0" data-width="1920" data-height="1080" data-fps="30000/1001">
+      <div class="card" id="card">
+        <div class="accent" id="accent"></div>
+        <div class="content">
+          <div class="kicker" id="kicker"></div>
+          <div class="route" id="route"></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      const vars = (window.__hyperframes && window.__hyperframes.getVariables)
+        ? window.__hyperframes.getVariables()
+        : { day_label: "DAY 1  ·  AUG 01", route: "Start → Destination", duration: 5.0 };
+      const dur = Number(vars.duration) || 5.0;
+      document.getElementById("root").setAttribute("data-duration", String(dur));
+      document.getElementById("kicker").textContent = vars.day_label || "";
+      const routeEl = document.getElementById("route");
+      const routeText = vars.route || "";
+      routeEl.textContent = routeText;
+      if (routeText.length > 36) routeEl.classList.add("compact");
+
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#card", { opacity: 0, x: -28 }, { opacity: 1, x: 0, duration: 0.55, ease: "power3.out" }, 0.05);
+      tl.fromTo("#accent", { scaleY: 0 }, { scaleY: 1, duration: 0.45, ease: "power2.out" }, 0.15);
+      tl.fromTo("#kicker", { opacity: 0, y: 6 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 0.2);
+      tl.fromTo("#route", { opacity: 0, y: 8 }, { opacity: 1, y: 0, duration: 0.45, ease: "power2.out" }, 0.28);
+      tl.to("#card", { opacity: 0, x: -16, duration: 0.55, ease: "power2.in" }, Math.max(1.5, dur - 0.6));
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["day_stage"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

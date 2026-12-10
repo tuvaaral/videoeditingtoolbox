@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Pipeline runtime directories & rendered outputs
+cache/
+out/
+review/
+footage/
+tools/
+assets/graphics/.hyperframes/
+
+# Project-specific edit configs & media (keep *.example templates)
+film.json
+days/*.json
+library/*.json
+assets/music/*.mp3
+assets/music/*.wav
+assets/music/*.flac
+assets/music/CREDITS.md
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*.tmp
