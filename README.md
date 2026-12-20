@@ -76,3 +76,7 @@ The agent can look at frames, write the JSON, run the renders and fix what the v
 - `scripts/render_titles.py` — Offline HyperFrames motion graphics + YouTube thumbnail generator
 - `scripts/audit_audio.py` — Whole-film audio continuity & RMS loudness jump auditor
 - `scripts/build.py` — Modular validator, storyboarder, 720p HUD previewer, and 1080p EBU R128 masterer (`--final`, `--no-burn-subs`, `--audio-only`)
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled RNNoise model `assets/models/sh.rnnn` is third-party work with its own terms: see [assets/models/README.md](assets/models/README.md).
