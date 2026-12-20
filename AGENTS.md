@@ -48,6 +48,21 @@ Edit decisions and clip facts are kept apart, and everything is addressed in sou
 - The editorial `role` is free text to the code: only `a_roll` and `hybrid` are tested for (by `align_source_subs.py`). The documented set is `a_roll`, `b_roll`, `hybrid`, `discard`.
 - The FFmpeg rules in `editing.md` section 5 (zero B-frames, stitchable CFR, `asetpts=N/SR/TB`, limiter after resample, no RNNoise on ambience) each fix a real seam or loudness defect. Keep them when editing filter graphs.
 
+## Decisions
+
+- Agent guidance lives in `AGENTS.md`; `CLAUDE.md` only imports it. User-facing material goes in `README.md`, the workflow in `editing.md`.
+- License is MIT (`LICENSE`). It does not cover the third-party model `assets/models/sh.rnnn`; its source, checksum and copyright status are in `assets/models/README.md`. Give any new bundled third-party file the same kind of note.
+- The primary subtitle field keeps the name `fi` in JSON and dataclasses for every language, so existing libraries stay loadable. Only the SRT file name and the MP4 track tag follow `film.json` `language`. With `language: "en"` the primary SRT is `{slug}_primary.srt`, because `{slug}_en.srt` is the translation.
+- The unused-clip role is `discard`.
+
 ## Status
 
-- Template only: no project is checked in here. Nothing in progress.
+- Template only: no project is checked in here. Nothing in progress; `main` is pushed to `origin`.
+- The language-dependent SRT naming and track tags are covered by unit tests only. No real render has been run with a language other than `fi`.
+
+## Next steps
+
+- None planned. Known loose ends, to pick up only if wanted:
+  1. `build.py --verify-seam` still writes `cache/plans/seam_verify_fi.srt` whatever the language (a cache fixture, not a deliverable).
+  2. `video_engine._SUBTITLE_LANGS` lists 12 languages; other two-letter codes get the MP4 tag `und`.
+  3. There is no dependency manifest (`requirements.txt` or `pyproject.toml`); the install line is in `README.md`.
