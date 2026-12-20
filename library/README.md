@@ -18,7 +18,7 @@ python scripts/ingest_footage.py --raw-dir /path/to/your/footage --scan-speech -
 
 2. `editorial.json` (human/agent-vetted)
    - Per-clip editorial annotations: `day_num`, `role` (`a_roll`, `b_roll`,
-     `hybrid`, `skip`), `rating` (1–5), optional `crop`, `recommended_speed`,
+     `hybrid`, `discard`), `rating` (1–5), optional `crop`, `recommended_speed`,
      `landmark_hint`, `lens_issues` (`[{in, out, kind}]`), `best_windows`
      (`[{in, out, kind, note}]`), and `visual_summary`.
    - Visual vetting contact sheets and 1 fps strips are generated via:

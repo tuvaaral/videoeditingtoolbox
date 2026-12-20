@@ -485,6 +485,33 @@ def render_segment_video(
                 artifact.unlink()
 
 
+# ISO 639-1 code -> (ISO 639-2 tag for the MP4 track, track title).
+_SUBTITLE_LANGS = {
+    "fi": ("fin", "Finnish"),
+    "sv": ("swe", "Swedish"),
+    "no": ("nor", "Norwegian"),
+    "da": ("dan", "Danish"),
+    "de": ("deu", "German"),
+    "fr": ("fra", "French"),
+    "es": ("spa", "Spanish"),
+    "it": ("ita", "Italian"),
+    "nl": ("nld", "Dutch"),
+    "pt": ("por", "Portuguese"),
+    "et": ("est", "Estonian"),
+    "en": ("eng", "English"),
+}
+
+
+def _subtitle_track_tag(language: str) -> tuple[str, str]:
+    """Return the MP4 language tag and title for a film.json language code."""
+    code = (language or "").strip().lower()
+    if code in _SUBTITLE_LANGS:
+        return _SUBTITLE_LANGS[code]
+    if len(code) == 3 and code.isalpha():
+        return code, code
+    return "und", code or "Primary"
+
+
 def mux_scope(
     plan: CompiledPlan,
     seg_videos: list[Path],
@@ -492,6 +519,7 @@ def mux_scope(
     en_srt: Path | None,
     out_mp4: Path,
     fi_srt: Path | None = None,
+    primary_language: str = "fi",
 ) -> Path:
     """Losslessly concat stitchable segment MP4s and mux mastered AAC + optional soft SRTs."""
     if not seg_videos:
@@ -511,7 +539,7 @@ def mux_scope(
 
     soft_srts: list[tuple[Path, str, str]] = []
     for candidate_raw, lang, title in (
-        (fi_srt, "fin", "Finnish"),
+        (fi_srt, *_subtitle_track_tag(primary_language)),
         (en_srt, "eng", "English"),
     ):
         if candidate_raw is not None:

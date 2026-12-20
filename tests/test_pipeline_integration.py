@@ -1140,6 +1140,16 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(out_nosubs["fi_srt"].name, "northern_trail_fi.srt")
         self.assertEqual(out_nosubs["en_srt"].name, "northern_trail_en.srt")
 
+        # Primary SRT name and soft-track tag follow film.json 'language'
+        sv_film = replace(self.film, language="sv")
+        out_sv = build_cli._scope_output_paths("final", plan, film=sv_film, burn_subs=False)
+        self.assertEqual(out_sv["fi_srt"].name, "northern_trail_sv.srt")
+        en_film = replace(self.film, language="en")
+        out_en = build_cli._scope_output_paths("final", plan, film=en_film, burn_subs=False)
+        self.assertNotEqual(out_en["fi_srt"], out_en["en_srt"])
+        self.assertEqual(video_engine._subtitle_track_tag("sv"), ("swe", "Swedish"))
+        self.assertEqual(video_engine._subtitle_track_tag("xx")[0], "und")
+
         # Verify mux_scope maps both FI and EN mov_text streams when fi_srt + en_srt are provided
         seg_mp4s = []
         for idx, _ in enumerate(plan.segments):

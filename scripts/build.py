@@ -190,11 +190,15 @@ def _scope_output_paths(
     burn_subs: bool = True,
 ) -> dict[str, Path]:
     suffix = "" if burn_subs else "_nosubs"
+    lang = models.sanitize_slug(film.language, "fi") if film is not None else "fi"
+    if lang == "en":
+        # The English translation track already owns *_en.srt.
+        lang = "primary"
     if mode == "preview":
         return {
             "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_720p{suffix}.mp4",
             "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_en.srt",
-            "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_fi.srt",
+            "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_{lang}.srt",
             "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_preview_audio.m4a",
         }
     if plan.scope_kind == "full":
@@ -206,13 +210,13 @@ def _scope_output_paths(
         return {
             "mp4": paths.OUT_DIR / f"{slug}_1080p{suffix}.mp4",
             "en_srt": paths.OUT_DIR / f"{slug}_en.srt",
-            "fi_srt": paths.OUT_DIR / f"{slug}_fi.srt",
+            "fi_srt": paths.OUT_DIR / f"{slug}_{lang}.srt",
             "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_final_audio.m4a",
         }
     return {
         "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_1080p{suffix}.mp4",
         "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_en.srt",
-        "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_fi.srt",
+        "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_{lang}.srt",
         "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_final_audio.m4a",
     }
 
@@ -527,6 +531,7 @@ def _run_render_mode(
             en_srt,
             out_mp4,
             fi_srt=None if burn_subs else fi_srt,
+            primary_language=film.language,
         )
 
     v_info = video_engine.verify_muxed_video(out_mp4, plan.total_n_frames)

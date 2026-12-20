@@ -189,6 +189,12 @@ python scripts/build.py --range day1..day3 --preview
 python scripts/build.py --full --preview
 ```
 
+Other `build.py` options:
+- `--segment`, `--day`, and `--range` require `--preview` or `--final`; without a scope flag the scope is `--full`.
+- `--no-music` leaves music cues out of the audio master.
+- `--fast-audio` skips RNNoise in the audio master for a quicker turnaround.
+- `--verify-seam` renders a short 1080p fixture from the first clips in `library/technical.json` and checks the concat seam (frame count, A/V drift, loudness).
+
 ### Phase 7 — Whole-Film Audio Continuity Audit
 Before final mastering, run `audit_audio.py` on the preview or final MP4 to catch subtle audio rough edges automatically:
 
@@ -220,7 +226,7 @@ python scripts/build.py --full --final
 
 Outputs in `out/`:
 - `{slug}_1080p_nosubs.mp4` / `{slug}_1080p.mp4` — `1920×1080`, `30000/1001` CFR H.264 High L4.1 (`bt709`, `+faststart`), stereo AAC 256 kbps, two-pass EBU R128 (`-14.0 ± 0.5 LUFS`, `TP ≤ -1.0 dBFS`).
-- `{slug}_fi.srt` and `{slug}_en.srt` — matching cue counts.
+- `{slug}_{language}.srt` (primary language from `film.json`, e.g. `_fi.srt`) and `{slug}_en.srt` — matching cue counts. The cue text field in `library/subtitles_source.json` is named `fi` whatever the language.
 - `youtube_description.txt` — exact `MM:SS` chapters starting at `00:00 Intro` + CC-BY 4.0 music attributions.
 - `{slug}_thumbnail_1280x720.jpg` — generated if `thumbnail` is configured in `film.json`.
 

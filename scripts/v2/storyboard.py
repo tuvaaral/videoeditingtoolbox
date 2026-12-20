@@ -26,7 +26,6 @@ from .models import (
     VideoSlice,
 )
 
-TARGET_RUNTIME_MIN = (25.0, 35.0)
 TRACK_WIDTH = 72
 EPS = 1e-6
 
@@ -243,16 +242,18 @@ def _build_full_storyboard(
     film: FilmManifest | None = None,
 ) -> str:
     total_min = plan.total_dur_s / 60.0
+    # Same rule as validator.py: a target applies only when film.json gives [min, max].
     if film is not None and len(film.target_runtime_min) == 2:
         target_lo, target_hi = float(film.target_runtime_min[0]), float(film.target_runtime_min[1])
+        if target_lo <= total_min <= target_hi:
+            budget_status = "on target"
+        elif total_min < target_lo:
+            budget_status = f"{target_lo - total_min:.1f} min under target"
+        else:
+            budget_status = f"{total_min - target_hi:.1f} min over target"
+        target_line = f"- **Target range**: `{target_lo:g}–{target_hi:g} min` ({budget_status})"
     else:
-        target_lo, target_hi = TARGET_RUNTIME_MIN
-    if target_lo <= total_min <= target_hi:
-        budget_status = "on target"
-    elif total_min < target_lo:
-        budget_status = f"{target_lo - total_min:.1f} min under target"
-    else:
-        budget_status = f"{total_min - target_hi:.1f} min over target"
+        target_line = "- **Target range**: not set (`target_runtime_min` in film.json)"
 
     ab = _compute_ab_stats(plan)
     music_dur_s, music_pct = _compute_music_stats(plan)
@@ -265,7 +266,7 @@ def _build_full_storyboard(
         + f" · slug `{plan.scope_slug}`",
         f"- **Total runtime**: **{fmt_mmss_int(plan.total_dur_s)}** "
         f"({total_min:.2f} min, {plan.total_dur_s:.2f}s, {plan.total_n_frames} frames @ {plan.delivery.fps})",
-        f"- **Target range**: `{target_lo:g}–{target_hi:g} min` ({budget_status})",
+        target_line,
         "",
         "## Per-Day Runtime Budget",
         "",
