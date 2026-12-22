@@ -4,7 +4,7 @@
 Aligns newly included or expanded A-roll/hybrid speech clips directly in
 ``library/subtitles_source.json`` while preserving all ``status == "verified"``
 cues verbatim. Uses CPU ``int8`` ``faster-whisper medium`` on per-clip
-RNNoise-denoised 16 kHz mono WAV audio loaded into ``np.float32`` arrays,
+DeepFilterNet-denoised 16 kHz mono WAV audio loaded into ``np.float32`` arrays,
 releasing temporary files and audio buffers after each clip.
 """
 
@@ -16,6 +16,7 @@ import gc
 import re
 import subprocess
 import sys
+import tempfile
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -594,40 +595,59 @@ def write_subtitles_review(
     return target
 
 
-def _escape_ffmpeg_filter_path(path: Path) -> str:
-    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+# Noise reduction limit for the Whisper input. A limited pass keeps more of the quiet
+# speech than a full one, which Whisper transcribes worse on windy clips.
+ALIGN_DENOISE_LIMIT_DB = 12
 
 
-def _extract_rnnoise_pcm16(
+def _extract_denoised_pcm16(
     src_video: Path,
     tmp_wav: Path,
-    rnnoise_model: Path = paths.RNNOISE_MODEL,
 ) -> np.ndarray:
-    """Extract 16 kHz mono RNNoise-cleaned PCM WAV via FFmpeg and load into float32 numpy."""
+    """Extract 16 kHz mono DeepFilterNet-cleaned PCM WAV and load into float32 numpy."""
     if not src_video.is_file():
         raise FileNotFoundError(f"Missing raw source video: {src_video}")
-    if not rnnoise_model.is_file():
-        raise FileNotFoundError(f"Missing RNNoise model: {rnnoise_model}")
+    df_bin = Path(paths.DEEP_FILTER_BIN)
+    if not df_bin.is_file():
+        raise FileNotFoundError(
+            f"Missing DeepFilterNet binary: {df_bin}. Install it (see README.md) "
+            "or set DEEP_FILTER_BIN."
+        )
 
     tmp_wav.parent.mkdir(parents=True, exist_ok=True)
-    model_esc = _escape_ffmpeg_filter_path(rnnoise_model)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(src_video),
-        "-vn",
-        "-af",
-        f"aresample=48000,arnndn=m='{model_esc}':mix=0.95,highpass=f=90,aresample=16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(tmp_wav),
-    ]
-    subprocess.run(cmd, check=True)
+    with tempfile.TemporaryDirectory(prefix=".tmp_align_", dir=tmp_wav.parent) as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        raw_wav = tmp_dir / "raw.wav"
+        # deep-filter reads only 48 kHz 16-bit WAV.
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(src_video), "-vn",
+                "-af", "aresample=48000",
+                "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                str(df_bin),
+                "--compensate-delay",
+                "--atten-lim-db",
+                str(ALIGN_DENOISE_LIMIT_DB),
+                "-o",
+                str(tmp_dir / "out"),
+                str(raw_wav),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(tmp_dir / "out" / raw_wav.name),
+                "-af", "highpass=f=90,aresample=16000",
+                "-ac", "1", "-c:a", "pcm_s16le", str(tmp_wav),
+            ],
+            check=True,
+        )
     with wave.open(str(tmp_wav), "rb") as wf:
         raw = wf.readframes(wf.getnframes())
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
@@ -897,7 +917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         audio: np.ndarray | None = None
         words: list[tuple[str, str, float, float]] = []
         try:
-            audio = _extract_rnnoise_pcm16(src_video, tmp_wav)
+            audio = _extract_denoised_pcm16(src_video, tmp_wav)
             words = _transcribe_clip_words(
                 model,
                 audio,

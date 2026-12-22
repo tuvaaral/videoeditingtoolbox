@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import wave
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -166,6 +167,10 @@ def probe_video_file(file_path: Path) -> dict[str, Any]:
 
     dt_pair = _parse_datetime_from_name(file_path.name)
     if dt_pair is None:
+        # QuickTime's creationdate is the recording time in local time, whereas
+        # creation_time can be UTC or the time the file was imported.
+        dt_pair = _parse_iso_creation_time(fmt_tags.get("com.apple.quicktime.creationdate"))
+    if dt_pair is None:
         dt_pair = _parse_iso_creation_time(
             fmt_tags.get("creation_time") or v_tags.get("creation_time")
         )
@@ -199,6 +204,42 @@ def discover_video_files(raw_dir: Path) -> list[Path]:
             found.append(p)
     found.sort(key=lambda p: p.relative_to(raw_dir).as_posix().lower())
     return found
+
+
+def _clip_number(cid: str) -> int:
+    match = re.fullmatch(r"c(\d+)", cid)
+    return int(match.group(1)) if match else 0
+
+
+def match_existing_clips(
+    probed: Sequence[tuple[str, float]],
+    existing: dict[str, models.TechnicalClip],
+) -> dict[str, str]:
+    """Map each known (rel_path, src_dur) of a probed file to its existing clip id.
+
+    Files are matched by rel_path. A file at a new path (moved, or ingested with another
+    --raw-dir) still matches when its name and duration fit exactly one existing clip
+    whose old path is gone, and no other new file fits that clip.
+    """
+    cid_by_rel = {c.rel_path: cid for cid, c in existing.items()}
+    matched = {rel: cid_by_rel[rel] for rel, _ in probed if rel in cid_by_rel}
+    gone = {cid: c for cid, c in existing.items() if cid not in set(matched.values())}
+
+    candidates: dict[str, list[str]] = {}
+    for rel, dur in probed:
+        if rel in matched:
+            continue
+        name = rel.rsplit("/", 1)[-1].lower()
+        candidates[rel] = [
+            cid
+            for cid, c in gone.items()
+            if c.filename.lower() == name and abs(c.src_dur - dur) <= 0.05
+        ]
+    claims = [cid for cids in candidates.values() for cid in cids]
+    for rel, cids in candidates.items():
+        if len(cids) == 1 and claims.count(cids[0]) == 1:
+            matched[rel] = cids[0]
+    return matched
 
 
 def _extract_mono_16k(src_video: Path, tmp_wav: Path) -> np.ndarray:
@@ -311,7 +352,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing editorial.json and subtitles_source.json entries instead of preserving human edits.",
+        help=(
+            "Reset editorial.json and subtitles_source.json entries instead of preserving human "
+            "edits, and drop clips whose files are gone. Clip ids are kept."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -357,31 +401,76 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     probed_rows.sort(key=lambda item: (item[2]["date"], item[2]["tod"], item[1].lower()))
 
-    unique_dates = sorted({row[2]["date"] for row in probed_rows})
-    date_to_day = {d: idx for idx, d in enumerate(unique_dates, start=1)}
-
     existing_tech: dict[str, models.TechnicalClip] = {}
     existing_ed: dict[str, models.EditorialClip] = {}
     existing_subs: dict[str, list[models.SourceSubtitleCue]] = {}
-    if not args.force:
-        if paths.TECHNICAL_JSON.is_file():
-            existing_tech = models.load_technical()
-        if paths.EDITORIAL_JSON.is_file():
-            existing_ed = models.load_editorial()
-        if paths.SUBTITLES_SOURCE_JSON.is_file():
-            existing_subs = models.load_subtitles_source()
+    if paths.TECHNICAL_JSON.is_file():
+        existing_tech = models.load_technical()
+    if paths.EDITORIAL_JSON.is_file():
+        existing_ed = models.load_editorial()
+    if paths.SUBTITLES_SOURCE_JSON.is_file():
+        existing_subs = models.load_subtitles_source()
 
-    existing_cid_by_rel = {c.rel_path: cid for cid, c in existing_tech.items()}
+    existing_selects = models.load_selects()
 
+    if (
+        not existing_tech
+        and (existing_ed or existing_subs or existing_selects)
+        and not args.force
+    ):
+        print(
+            f"Error: {paths.TECHNICAL_JSON} is missing or empty, so the entries in editorial.json, "
+            "subtitles_source.json and selects.json cannot be matched to files. Restore it, or pass --force "
+            "to start over.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Clip ids are permanent: days/*.json, vetting notes and subtitles refer to them.
+    # A known file keeps its id and a new file takes the next free number, so ids follow
+    # recording order only on the first ingest; TechnicalClip.idx always does.
+    known_cids = match_existing_clips(
+        [(rel_path, meta["src_dur"]) for _, rel_path, meta in probed_rows], existing_tech
+    )
+    used_cids = {*existing_tech, *existing_ed, *existing_subs, *existing_selects}
+    next_num = max((_clip_number(cid) for cid in used_cids), default=0) + 1
     width_pad = 4 if len(probed_rows) >= 1000 else 3
+
+    # Clips whose files were not found (unmounted disk, unreadable file) keep their entries.
+    kept_missing = (
+        {}
+        if args.force
+        else {
+            cid: clip
+            for cid, clip in existing_tech.items()
+            if cid not in set(known_cids.values())
+        }
+    )
+    if kept_missing:
+        print(
+            f"Warning: {len(kept_missing)} known clip(s) not found or unreadable under {raw_dir}; "
+            "their library entries are kept (--force drops them):",
+            file=sys.stderr,
+        )
+        for cid, clip in kept_missing.items():
+            print(f"  {cid}  {clip.rel_path}", file=sys.stderr)
+
+    unique_dates = sorted(
+        {row[2]["date"] for row in probed_rows} | {c.date for c in kept_missing.values()}
+    )
+    date_to_day = {d: idx for idx, d in enumerate(unique_dates, start=1)}
+
     technical: dict[str, models.TechnicalClip] = {}
     editorial: dict[str, models.EditorialClip] = {}
     subtitles_source: dict[str, list[models.SourceSubtitleCue]] = {}
 
     clip_abs_paths: dict[str, tuple[Path, bool]] = {}
 
-    for idx, (vf, rel_path, meta) in enumerate(probed_rows, start=1):
-        cid = f"c{idx:0{width_pad}d}"
+    for vf, rel_path, meta in probed_rows:
+        cid = known_cids.get(rel_path)
+        if cid is None:
+            cid = f"c{next_num:0{width_pad}d}"
+            next_num += 1
         cam = detect_camera(
             vf.name,
             rel_path,
@@ -389,18 +478,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             encoder=meta["encoder"],
             custom_rules=custom_rules,
         )
-        day_num = date_to_day[meta["date"]]
-
-        prev_cid = existing_cid_by_rel.get(rel_path)
-        prev_cues = existing_subs.get(prev_cid or cid, []) if not args.force else []
-        prev_has_speech = (
-            existing_tech[prev_cid].has_speech_raw
-            if prev_cid and prev_cid in existing_tech and not args.force
-            else bool(prev_cues)
-        )
+        prev_tech = existing_tech.get(cid) if not args.force else None
 
         technical[cid] = models.TechnicalClip(
-            idx=idx,
+            idx=0,
             filename=vf.name,
             rel_path=rel_path,
             date=meta["date"],
@@ -412,13 +493,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             color_transfer=meta["color_transfer"],
             is_hlg=meta["is_hlg"],
             src_dur=meta["src_dur"],
-            has_speech_raw=prev_has_speech,
+            has_speech_raw=prev_tech.has_speech_raw if prev_tech else False,
         )
+        clip_abs_paths[cid] = (vf, bool(meta["has_audio"]))
 
-        if not args.force and prev_cid and prev_cid in existing_ed:
-            editorial[cid] = existing_ed[prev_cid]
-        elif not args.force and cid in existing_ed and prev_cid is None:
-            editorial[cid] = existing_ed[cid]
+    technical.update(kept_missing)
+    technical = dict(
+        sorted(
+            technical.items(),
+            key=lambda item: (item[1].date, item[1].tod, item[1].rel_path.lower()),
+        )
+    )
+    for idx, (cid, tech) in enumerate(technical.items(), start=1):
+        tech.idx = idx
+        # day_num is derived from the date, so a preserved entry takes the recomputed day.
+        day_num = date_to_day[tech.date]
+        if not args.force and cid in existing_ed:
+            editorial[cid] = replace(existing_ed[cid], day_num=day_num)
         else:
             editorial[cid] = models.EditorialClip(
                 day_num=day_num,
@@ -427,15 +518,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lens_issues=[],
                 best_windows=[],
             )
-
-        if prev_cues:
-            subtitles_source[cid] = prev_cues
-
-        clip_abs_paths[cid] = (vf, bool(meta["has_audio"]))
+        if not args.force and existing_subs.get(cid):
+            subtitles_source[cid] = existing_subs[cid]
 
     if args.dry_run:
         print(
-            f"Dry run: discovered {len(technical)} clip(s) across {len(unique_dates)} day(s) in {raw_dir}"
+            f"Dry run: {len(technical)} clip(s) across {len(unique_dates)} day(s) in {raw_dir}"
         )
         for cid, tech in technical.items():
             ed = editorial[cid]
@@ -460,7 +548,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tmp_wav = paths.CACHE_DIR / "tmp_ingest_speech.wav"
         n_speech = 0
         for idx, (cid, tech) in enumerate(technical.items(), start=1):
-            vf, has_audio = clip_abs_paths[cid]
+            vf, has_audio = clip_abs_paths.get(cid, (None, False))
             if not has_audio:
                 continue
             existing_cues = subtitles_source.get(cid, [])

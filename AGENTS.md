@@ -25,44 +25,63 @@ python3 scripts/build.py --full --final --no-burn-subs
 
 Edit decisions and clip facts are kept apart, and everything is addressed in source-clip seconds, so a recut never invalidates vetting notes or subtitle timing.
 
-- **Inputs:** `film.json` (manifest, unit list, music cues anchored to segment/beat edges), `days/*.json` (units, each with segments, each with beats), `library/{technical,editorial,subtitles_source}.json` (clip facts). All of these are gitignored; only the `*.example` templates are tracked.
+- **Inputs:** `film.json` (manifest, unit list, music cues anchored to segment/beat edges), `days/*.json` (units, each with segments, each with beats), `library/{technical,editorial,subtitles_source}.json` (clip facts), and the optional `library/selects.json` (sections the user marked). All of these are gitignored; only the `*.example` templates are tracked.
 - **`scripts/v2/models.py`:** every dataclass plus its JSON loader and writer, for both the authored inputs and the compiled plan. A new JSON field needs the dataclass, `_x_from_dict` and `_x_to_dict` changed together; a round-trip test covers this.
 - **`scripts/v2/validator.py`:** runs before every render and blocks it on errors (slices under 1.0 s, clip reuse, overlapping overlays or speech).
-- **`scripts/v2/compiler.py`:** turns a scope into a frame-snapped `CompiledPlan` (30000/1001 fps): a video edit list per segment, speech track A and ambience track B with duck windows and crossfades, projected overlays, and music cues clipped to the scope. The plan is saved under `cache/plans/`.
+- **`scripts/v2/compiler.py`:** turns a scope into a frame-snapped `CompiledPlan` (at `film.json` `delivery.fps`): a video edit list per segment, speech track A and ambience track B with duck windows and crossfades, projected overlays, and music cues clipped to the scope. The plan is saved under `cache/plans/`.
 - **Render stages** (`build.py:_run_render_mode`):
   1. `media.py` renders per-beat video and audio slices.
   2. `video_engine.py` builds one video per segment (overlays, fades, preview HUD, burned-in subtitles); `audio_engine.py` builds two stems per segment.
-  3. `audio_engine.py` masters the whole scope (music, ducking, two-pass loudnorm, limiter); `video_engine.mux_scope` concatenates segment videos with stream copy and muxes audio and soft subtitles.
+  3. `audio_engine.py` denoises each speech stem with DeepFilterNet3 (`denoise_stem_a`, cached as `*_a_dfn3.flac`), then masters the whole scope (dry/denoised speech blend, music, ducking, two-pass loudnorm, limiter); `video_engine.mux_scope` concatenates segment videos with stream copy and muxes audio and soft subtitles.
   The result is then verified for frame count, audio/video drift and loudness.
 - **Caching:** each stage names its output by a hash of its inputs, so a change re-renders only what depends on it. A new render parameter must be added to the matching hash function (`video_slice_hash`, `audio_slice_hash`, `segment_video_hash`, `_stem_hash`), or stale cache files are reused.
 - **`--audio-only`:** re-renders audio slices, stems and the master, then remuxes into the existing MP4 without re-encoding video.
 - **Subtitles:** `subtitle_engine.py` projects source-anchored cues onto the compiled timeline and writes ASS (burn-in) and SRT. The primary cue field is named `fi` whatever the language; the primary SRT name and the soft-track language tag follow `film.json` `language` (`video_engine._SUBTITLE_LANGS` maps codes to MP4 tags).
-- **Titles:** `titles_engine.py` renders the HyperFrames compositions in `assets/graphics/compositions/` to `cache/titles/`, with a `.sig` file per title for skip-if-unchanged. Previews fall back to drawn text when a title is missing.
+- **Clip review:** `scripts/review_clips.py` is a standard-library web server on 127.0.0.1 with one page, `review_clips.html`. It encodes 720p previews to `cache/clip_previews/` (change `PREVIEW_TAG` with the encoder settings) and writes the marks to `library/selects.json`. The validator warns when an edit leaves the marked sections.
+- **Style and target:** `scripts/choose_style.py` saves a choice from the tracked `styles.json` in `film.json` (`style`, `target`, and the target's `target_runtime_min`). `v2/styles.py` loads the file, prints the guide (`--show`) and compares the median shot length with the style in `--validate` and `--storyboard`. It never blocks a render. A target with `"frame": "vertical"` makes `save_choice` set `delivery` to 1080×1920, and a horizontal one sets it back.
+- **Vertical 9:16:** `paths.VERTICAL` is read from `film.json` `delivery` at import and drives everything: `paths.frame_size`, the crop in `media._vertical_crop_filter` (moved by `focus_x` on beats, cutaways and editorial clips), the ASS header, `compositions/vertical/`, `cache/titles_vertical/` and `_vertical` in output names. Tests patch `paths.VERTICAL`. Landscape slice hashes do not include `focus_x`.
+- **Titles:** `titles_engine.py` renders the HyperFrames compositions in `assets/graphics/compositions/` to `cache/titles/` (`cache/titles_vertical/` for 9:16), with a `.sig` file per title for skip-if-unchanged. Previews fall back to drawn text when a title is missing.
 
 ## Things that are easy to get wrong
 
-- `scripts/v2/paths.py` computes every path and discovers tool binaries at import time. `PROJECT_DIR` is the repository root; `ROOT` is its parent directory and serves as a fallback location for footage and `tools/gyroflow`. `build.py` reassigns `paths.RAW_MEDIA_ROOT` after loading `film.json`, so read it as `paths.RAW_MEDIA_ROOT` at call time rather than importing the name.
+- `scripts/v2/paths.py` computes every path and discovers tool binaries at import time. `PROJECT_DIR` is the repository root; `ROOT` is its parent directory and serves as a fallback location for footage, `tools/gyroflow` and `tools/deepfilternet`. `build.py` reassigns `paths.RAW_MEDIA_ROOT` after loading `film.json`, so read it as `paths.RAW_MEDIA_ROOT` at call time rather than importing the name.
+- The delivery frame rate is read from `film.json` when `paths.py` is imported (default `30000/1001`). Derive any new frame-rate value from `paths.FPS_STR`, `FPS_VAL`, `VIDEO_TIMESCALE`, `FRAME_PTS_STEP` or `X264_PARAMS`; never hard-code one.
+- Clip ids are permanent and not chronological after a re-ingest. Sort clips by `TechnicalClip.idx`, never by id.
 - Tests build a synthetic project in a temporary directory and patch `paths.ROOT`, `paths.PROJECT_DIR` and `paths.RAW_MEDIA_ROOT`. Code that captures a path at import time escapes that patching.
 - Scripts in `scripts/` add their own directory to `sys.path` and import `from v2 import ...`. Run them as files, not as modules.
-- Output names: full-scope finals go to `out/{output_slug}_1080p[_nosubs].mp4`; previews and partial-scope finals go to `out/previews/{scope_slug}_{720p|1080p}[_nosubs].mp4`.
+- Output names: full-scope finals go to `out/{output_slug}_1080p[_nosubs].mp4`; previews and partial-scope finals go to `out/previews/{scope_slug}_{720p|1080p}[_nosubs].mp4`. A vertical film adds `_vertical` after the slug.
 - The editorial `role` is free text to the code: only `a_roll` and `hybrid` are tested for (by `align_source_subs.py`). The documented set is `a_roll`, `b_roll`, `hybrid`, `discard`.
-- The FFmpeg rules in `editing.md` section 5 (zero B-frames, stitchable CFR, `asetpts=N/SR/TB`, limiter after resample, no RNNoise on ambience) each fix a real seam or loudness defect. Keep them when editing filter graphs.
+- The denoised speech stem is fed to FFmpeg's concat demuxer next to undenoised stems (segments without speech reuse the dry stem). It must keep the stems' exact FLAC format (`s32`, 24-bit): a file that differs is dropped silently, which shifts all later speech against the dry stem. `deep-filter` itself reads only 48 kHz 16-bit WAV. Change `DENOISE_TAG` when the denoiser or its flags change, or cached `*_dfn3.flac` files are reused.
+- The FFmpeg rules in `editing.md` section 5 (zero B-frames, stitchable CFR, `asetpts=N/SR/TB`, limiter after resample, no denoising on ambience) each fix a real seam or loudness defect. Keep them when editing filter graphs.
 
 ## Decisions
 
 - Agent guidance lives in `AGENTS.md`; `CLAUDE.md` only imports it. User-facing material goes in `README.md`, the workflow in `editing.md`.
-- License is MIT (`LICENSE`). It does not cover the third-party model `assets/models/sh.rnnn`; its source, checksum and copyright status are in `assets/models/README.md`. Give any new bundled third-party file the same kind of note.
+- License is MIT (`LICENSE`). Nothing third-party is bundled. Give any bundled third-party file a note with its source, checksum and license next to it.
+- Speech denoising uses DeepFilterNet3 through the `deep-filter` 0.5.6 binary (not bundled, found by `paths.DEEP_FILTER_BIN`), replacing RNNoise. It runs once at full strength per segment; the strength is a dry/denoised blend in the Stage 3 graph (`DENOISE_MIX` 0.45, `DENOISE_MIX_MUSIC` 0.72), carried over from the old RNNoise mix values and not yet tuned by ear. `align_source_subs.py` denoises the Whisper input with a 12 dB limit.
 - The primary subtitle field keeps the name `fi` in JSON and dataclasses for every language, so existing libraries stay loadable. Only the SRT file name and the MP4 track tag follow `film.json` `language`. With `language: "en"` the primary SRT is `{slug}_primary.srt`, because `{slug}_en.srt` is the translation.
+- User marks live in `library/selects.json`, apart from `editorial.json`, so that agent edits and `ingest_footage.py --force` cannot overwrite them. They go before `best_windows`. Agents read this file and never write it.
+- The user chooses the style and target. Ask before writing an edit when `film.json` has none, then follow `choose_style.py --show`.
 - The unused-clip role is `discard`.
+- Re-ingest matches files by `rel_path`, then by unique name and duration when the old path is gone. It never deletes library entries without `--force`.
 
 ## Status
 
-- Template only: no project is checked in here. Nothing in progress; `main` is pushed to `origin`.
+- Template only: no project is checked in here.
+- DeepFilterNet3 replaced RNNoise (code, tests, docs; `assets/models/` removed). Checked with a four-segment master of real footage: output length exact, denoised stems sample-aligned, blend as specified. The sound has not been judged by ear, and no full-film render has been run with it.
+- Projects cloned from an older template need the `deep-filter` binary installed (see `README.md`); their first audio master re-denoises every speech stem.
 - The language-dependent SRT naming and track tags are covered by unit tests only. No real render has been run with a language other than `fi`.
+- Re-ingest, recording-date, frame-rate and `--verify-seam` bugs are fixed (unit tests added; `--verify-seam` passes on real footage at 25 and 29.97 fps). Projects copied from an older template keep the old code.
+- The style and target choice (optional Phase 3b) is covered by unit tests and was tried on a real cut. The set in `styles.json` is a first suggestion; the user has not reviewed it.
+- The clip review tool (optional Phase 2b) is tested with unit tests and in headless Chromium on real H.264, MPEG-2 and ProRes clips. The user has not tried it yet. Projects copied from an older template do not have it.
+- Vertical targets (`reel`, `long_reel`, `story`) are covered by unit tests, and a vertical final and a preview were rendered from real 1080p clips (size, frame count, titles, subtitles, framing and loudness checked). The safe-area margins are third-party estimates and have not been checked in an app.
 
 ## Next steps
 
-- None planned. Known loose ends, to pick up only if wanted:
+- Planned with the user: validator warning for cuts during speech, a view of the frames after an out point, per-shot loudness, overlap check against an earlier film, Whisper hallucination filter, warning for an empty English track, handbook additions, a clock offset per camera and date overrides at ingest, `--language auto` for mixed speech, and a tool that splits an edited reel into its shots.
+- Known loose ends, to pick up only if wanted:
   1. `build.py --verify-seam` still writes `cache/plans/seam_verify_fi.srt` whatever the language (a cache fixture, not a deliverable).
   2. `video_engine._SUBTITLE_LANGS` lists 12 languages; other two-letter codes get the MP4 tag `und`.
-  3. There is no dependency manifest (`requirements.txt` or `pyproject.toml`); the install line is in `README.md`.
+  3. `DENOISE_MIX` and `DENOISE_MIX_MUSIC` wait for the user's listening verdict (comparison files are kept outside the repo).
+  4. Mastering in `audio_engine.py` is fixed at -14 LUFS, so another `delivery.target_lufs` only makes the final check fail. The picture is always 1920×1080 or 1080×1920; `delivery.width` and `height` only choose the shape. In 16:9, a source with another shape is stretched.
+  5. There is no dependency manifest (`requirements.txt` or `pyproject.toml`); the install line is in `README.md`.

@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clip review</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #17191c; --panel: #1f2226; --line: #33383e; --text: #e6e8ea; --dim: #9aa2ab;
+  --mark: #f0a63a; --mark-soft: #f0a63a55; --speech: #6fa8dc; --hint: #7d8790; --bad: #ef7a6d;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-columns: 300px minmax(0, 1fr);
+  background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif;
+}
+button, select, input {
+  font: inherit; color: inherit; background: #2a2e33; border: 1px solid var(--line);
+  border-radius: 5px; padding: 4px 10px;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: #363b41; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--speech); outline-offset: 1px; }
+kbd { font: 12px ui-monospace, monospace; color: var(--dim); margin-left: 4px; }
+
+#side { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--line); }
+#tools { padding: 10px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
+#total { color: var(--dim); }
+#tools label { display: flex; gap: 6px; align-items: center; }
+#list { overflow-y: auto; flex: 1; min-height: 0; }
+#list h2 { position: sticky; top: 0; margin: 0; padding: 6px 10px; font-size: 13px; background: #262a2f; }
+.clip {
+  display: grid; grid-template-columns: 1fr auto; width: 100%; text-align: left; border: 0; border-radius: 0;
+  background: none; padding: 6px 10px; border-left: 3px solid transparent;
+}
+.clip[aria-current=true] { background: #30353b; border-left-color: var(--mark); }
+.clip .sub { grid-column: 1 / -1; color: var(--dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip .state { color: var(--dim); font-size: 12px; }
+.clip .state.has { color: var(--mark); }
+
+#main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 16px; gap: 10px; }
+#head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+#head h1 { font-size: 17px; margin: 0; }
+#info { color: var(--dim); }
+#saved { margin-left: auto; color: var(--dim); }
+#saved.bad { color: var(--bad); }
+#stage { position: relative; flex: 1 1 0; min-height: 160px; background: #000; border-radius: 6px; overflow: hidden; }
+video { width: 100%; height: 100%; display: block; object-fit: contain; }
+#wait { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 20px; text-align: center; background: #000; }
+#wait[hidden] { display: none; }
+#cue { min-height: 20px; color: var(--speech); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#time { position: relative; height: 58px; flex: none; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; cursor: pointer; touch-action: none; }
+#time div { position: absolute; }
+.speech { top: 3px; height: 5px; background: var(--speech); border-radius: 2px; min-width: 2px; }
+.hint { top: 11px; height: 5px; background: var(--hint); border-radius: 2px; min-width: 2px; }
+.sec { top: 20px; bottom: 4px; background: var(--mark-soft); border: 1px solid var(--mark); min-width: 3px; }
+.sec.on { background: #f0a63a99; }
+.grip { top: -1px; bottom: -1px; width: 9px; cursor: ew-resize; background: var(--mark); }
+.grip.in { left: -5px; } .grip.out { right: -5px; }
+#pend { top: 20px; bottom: 4px; border-left: 2px dashed var(--mark); background: #f0a63a22; }
+#head-line { top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; pointer-events: none; }
+.key { display: flex; gap: 14px; color: var(--dim); font-size: 12px; }
+.key i { display: inline-block; width: 14px; height: 5px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+
+#bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#clock { font: 14px ui-monospace, monospace; min-width: 150px; }
+#rows { flex: none; max-height: 26vh; overflow-y: auto; }
+.row { display: flex; gap: 6px; align-items: center; padding: 4px; border-top: 1px solid var(--line); }
+.row.on { background: #2b2822; }
+.row .range { font: 13px ui-monospace, monospace; min-width: 220px; }
+.row input { flex: 1; min-width: 80px; }
+.row .short { color: var(--bad); font-size: 12px; }
+#empty { color: var(--dim); padding: 6px 4px; }
+</style>
+</head>
+<body>
+<nav id="side" aria-label="Clips">
+  <div id="tools">
+    <div id="total"></div>
+    <select id="filter" aria-label="Show clips">
+      <option value="all">All clips</option>
+      <option value="new">Not reviewed</option>
+      <option value="marked">With sections</option>
+      <option value="none">Nothing to use</option>
+    </select>
+    <label><input type="checkbox" id="hide" checked> Hide discarded clips</label>
+  </div>
+  <div id="list"></div>
+</nav>
+<main id="main">
+  <div id="head"><h1 id="name">Loading…</h1><span id="info"></span><span id="saved" role="status"></span></div>
+  <div id="stage">
+    <video id="video" preload="auto" playsinline></video>
+    <div id="wait"><span id="waittext">Loading clips…</span><button id="retry" hidden>Try again</button></div>
+  </div>
+  <div id="cue"></div>
+  <div id="time" aria-hidden="true"></div>
+  <div class="key">
+    <span><i style="background:var(--mark)"></i>your sections</span>
+    <span><i style="background:var(--speech)"></i>speech</span>
+    <span><i style="background:var(--hint)"></i>suggested parts</span>
+  </div>
+  <div id="bar">
+    <button id="play">Play <kbd>Space</kbd></button>
+    <span id="clock"></span>
+    <button id="in">Set start <kbd>I</kbd></button>
+    <button id="out">Set end <kbd>O</kbd></button>
+    <button id="whole">Use whole clip <kbd>W</kbd></button>
+    <button id="none" aria-pressed="false">Nothing to use <kbd>X</kbd></button>
+    <button id="prev">Previous <kbd>P</kbd></button>
+    <button id="next">Next <kbd>N</kbd></button>
+    <select id="rate" aria-label="Playback speed">
+      <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+      <option value="2">2×</option><option value="4">4×</option>
+    </select>
+    <kbd>← → frame, Shift+← → 1 s, J L 5 s, Del removes</kbd>
+  </div>
+  <div id="rows"></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const video = $("video");
+const MIN_SECTION = 1.0;   // The validator refuses shots shorter than this.
+let clips = [], cur = null, picked = null, pending = null, stopAt = null, openTimer = 0, dragging = false;
+
+function el(tag, props = {}, ...kids) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+}
+function stamp(t) {
+  const cs = Math.round(t * 100);
+  return `${Math.floor(cs / 6000)}:${String(Math.floor(cs / 100) % 60).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`;
+}
+const round = t => Math.round(t * 1000) / 1000;
+const clamp = t => Math.min(Math.max(t, 0), cur.dur);
+const now = () => round(clamp(video.currentTime));
+function say(text, bad = false) { $("saved").textContent = text; $("saved").className = bad ? "bad" : ""; }
+
+/* ---------- saving: one request at a time per clip, always the latest marks ---------- */
+async function save(clip) {
+  clip.dirty = true;
+  if (clip.saving) return;
+  clip.saving = true;
+  say("Saving…");
+  try {
+    while (clip.dirty) {
+      clip.dirty = false;
+      const res = await fetch(`/api/sections/${clip.id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sections: clip.sections }),
+      });
+      if (!res.ok) throw new Error((await res.json()).error);
+    }
+    if (!clips.some(c => c.dirty)) say("Saved");
+  } catch (err) {
+    clip.dirty = true;
+    say(`${clip.id} is not saved: ${err.message}. Trying again…`, true);
+    setTimeout(() => { if (clip.dirty && !clip.saving) save(clip); }, 3000);
+  } finally { clip.saving = false; }
+}
+addEventListener("beforeunload", e => { if (clips.some(c => c.dirty || c.saving)) e.preventDefault(); });
+
+function changed() {
+  cur.sections.sort((a, b) => a.in - b.in || a.out - b.out);
+  save(cur); drawAll();
+}
+
+/* ---------- marks ---------- */
+function addSection(a, b) {
+  picked = { in: round(a), out: round(b), note: "" };
+  cur.sections = [...(cur.sections || []), picked];
+  pending = null;
+  changed();
+}
+function setStart() { if (ready()) { pending = now(); drawTime(); drawBar(); say("Start set. Go to the end and press O."); } }
+function setEnd() {
+  if (!ready()) return;
+  if (pending === null) return say("Set a start first (I).", true);
+  const t = now();
+  if (t <= pending) return say("The end must be after the start.", true);
+  addSection(pending, t);
+}
+function remove(sec) {
+  cur.sections = cur.sections.filter(s => s !== sec);
+  if (picked === sec) picked = null;
+  if (!cur.sections.length) cur.sections = null;
+  save(cur); drawAll();
+}
+function toggleNone() {
+  if (!cur) return;
+  if (cur.sections && cur.sections.length) return say("Remove the sections first.", true);
+  cur.sections = cur.sections ? null : [];
+  pending = null;
+  save(cur); drawAll();
+}
+function moveEdge(sec, edge, t) {
+  if (edge === "in" ? t >= sec.out : t <= sec.in) return false;
+  sec[edge] = round(t);
+  return true;
+}
+function playSection(sec) { picked = sec; video.currentTime = sec.in; stopAt = sec.out; video.play(); drawAll(); }
+
+/* ---------- opening clips ---------- */
+const ready = () => cur !== null && $("wait").hidden;
+function showWait(text, retry = false) { $("wait").hidden = false; $("waittext").textContent = text; $("retry").hidden = !retry; }
+function open(clip, retry = false) {
+  if (!clip) return;
+  clearTimeout(openTimer);
+  cur = clip; picked = null; pending = null; stopAt = null;
+  video.removeAttribute("src"); video.load();
+  history.replaceState(null, "", `#${clip.id}`);
+  showWait("Preparing the preview…");
+  drawAll();
+  document.querySelector(".clip[aria-current=true]")?.scrollIntoView({ block: "nearest" });
+  // A short delay, so that stepping quickly through clips does not encode each of them.
+  openTimer = setTimeout(() => poll(clip, retry), 250);
+}
+async function poll(clip, retry) {
+  let res;
+  try { res = await (await fetch(`/api/preview/${clip.id}${retry ? "?retry" : ""}`)).json(); }
+  catch { res = { state: "lost" }; }
+  if (clip !== cur) return;
+  if (res.state === "ready") {
+    video.src = `/media/${clip.id}`;
+    video.playbackRate = Number($("rate").value);
+    const after = visible()[visible().indexOf(clip) + 1];
+    if (after) fetch(`/api/preview/${after.id}?ahead`).catch(() => {});
+    return;
+  }
+  if (res.state === "error" || res.error) return showWait(`No preview: ${res.error}`, true);
+  showWait(res.state === "lost" ? "No connection. Is review_clips.py still running?"
+    : res.state === "working" ? `Preparing the preview… ${Math.round(res.progress * 100)} %` : "Waiting for another preview…");
+  openTimer = setTimeout(() => poll(clip, false), res.state === "lost" ? 2000 : 400);
+}
+video.addEventListener("loadeddata", () => { $("wait").hidden = true; drawTime(); drawBar(); });
+video.addEventListener("error", () => { if (video.getAttribute("src")) showWait("The browser cannot play this preview.", true); });
+$("retry").onclick = () => open(cur, true);
+
+/* ---------- drawing ---------- */
+function visible() {
+  const f = $("filter").value;
+  return clips.filter(c => c === cur || (
+    (!$("hide").checked || c.role !== "discard" || (c.sections && c.sections.length)) &&
+    (f === "all" || (f === "new" && !c.sections) || (f === "marked" && c.sections && c.sections.length) ||
+     (f === "none" && c.sections && !c.sections.length))));
+}
+function step(dir) { const v = visible(); open(v[v.indexOf(cur) + dir]); }
+function drawList() {
+  const nodes = []; let day = null;
+  for (const c of visible()) {
+    if (c.day !== day) {
+      day = c.day;
+      nodes.push(el("h2", { textContent: `Day ${day}, ${c.date.replace(/^(\d{4})(\d\d)(\d\d)$/, "$1-$2-$3")}` }));
+    }
+    const n = c.sections ? c.sections.length : -1;
+    const b = el("button", { className: "clip", onclick: () => open(c), title: c.summary || c.filename },
+      el("span", { textContent: `${c.id}  ${stamp(c.dur).slice(0, -3)}` }),
+      el("span", { className: n > 0 ? "state has" : "state",
+        textContent: n > 0 ? `${n} section${n > 1 ? "s" : ""}` : n === 0 ? "nothing to use" : c.role === "discard" ? "discard" : "" }),
+      el("span", { className: "sub", textContent: c.summary || c.filename }));
+    if (c === cur) b.setAttribute("aria-current", "true");
+    nodes.push(b);
+  }
+  const top = $("list").scrollTop;
+  $("list").replaceChildren(...nodes);
+  $("list").scrollTop = top;
+  const all = clips.flatMap(c => c.sections || []);
+  $("total").textContent = `${clips.filter(c => c.sections).length} of ${clips.length} reviewed, ${stamp(all.reduce((s, x) => s + x.out - x.in, 0)).slice(0, -3)} marked`;
+}
+const pct = t => `${100 * t / cur.dur}%`;
+function band(cls, a, b) {
+  const d = el("div", { className: cls });
+  d.style.left = pct(a); d.style.width = pct(b - a);
+  return d;
+}
+function drawTime() {
+  if (!cur) return;
+  const kids = [...cur.speech.map(s => band("speech", s.in, s.out)), ...cur.suggested.map(s => band("hint", s.in, s.out))];
+  for (const s of cur.sections || []) {
+    const d = band(s === picked ? "sec on" : "sec", s.in, s.out);
+    if (s === picked) for (const edge of ["in", "out"]) {
+      const g = el("div", { className: `grip ${edge}` });
+      g.dataset.edge = edge; d.append(g);
+    }
+    kids.push(d);
+  }
+  if (pending !== null) { const d = band("", pending, Math.max(pending, now())); d.id = "pend"; kids.push(d); }
+  kids.push(el("div", { id: "head-line" }));
+  $("time").replaceChildren(...kids);
+  moveHead();
+}
+function moveHead() {
+  if (!cur) return;
+  const t = now();
+  $("head-line")?.style.setProperty("left", pct(t));
+  if (pending !== null && $("pend")) $("pend").style.width = pct(Math.max(0, t - pending));
+  $("clock").textContent = `${stamp(t)} / ${stamp(cur.dur)}`;
+  const cue = cur.speech.find(s => t >= s.in && t < s.out);
+  $("cue").textContent = cue ? cue.text : "";
+}
+function drawBar() {
+  const ok = ready();
+  for (const id of ["play", "in", "whole"]) $(id).disabled = !ok;
+  $("out").disabled = !ok || pending === null;
+  $("play").firstChild.textContent = video.paused ? "Play " : "Pause ";
+  $("none").disabled = !cur || Boolean(cur.sections && cur.sections.length);
+  $("none").setAttribute("aria-pressed", String(Boolean(cur && cur.sections && !cur.sections.length)));
+}
+function drawRows() {
+  const secs = cur.sections || [];
+  if (!secs.length) {
+    $("rows").replaceChildren(el("div", { id: "empty", textContent: cur.sections
+      ? "Marked as nothing to use. Press X to undo." : "No sections yet. Press I at the start and O at the end of a part you want." }));
+    return;
+  }
+  $("rows").replaceChildren(...secs.map((s, i) => {
+    const edge = which => { if (ready() && moveEdge(s, which, now())) { picked = s; changed(); } else say("The end must be after the start.", true); };
+    const note = el("input", { value: s.note, placeholder: "Note (optional)", ariaLabel: `Note for section ${i + 1}` });
+    const owner = cur;
+    note.onchange = () => { s.note = note.value.trim(); save(owner); };
+    const row = el("div", { className: s === picked ? "row on" : "row" },
+      el("button", { textContent: "Play", ariaLabel: `Play section ${i + 1}`, onclick: () => { if (ready()) playSection(s); } }),
+      el("span", { className: "range", textContent: `${stamp(s.in)} – ${stamp(s.out)} (${(s.out - s.in).toFixed(1)} s)` }),
+      el("button", { textContent: "Start here", title: "Move the start to the current frame", onclick: () => edge("in") }),
+      el("button", { textContent: "End here", title: "Move the end to the current frame", onclick: () => edge("out") }),
+      note,
+      ...(s.out - s.in < MIN_SECTION ? [el("span", { className: "short", textContent: "under 1 s, too short for a shot" })] : []),
+      el("button", { textContent: "Remove", onclick: () => remove(s) }));
+    row.addEventListener("pointerdown", e => {
+      if (e.target.closest("button, input") || picked === s) return;
+      picked = s; if (ready()) video.currentTime = s.in; drawTime(); drawRows();
+    });
+    return row;
+  }));
+}
+function drawAll() {
+  $("name").textContent = `${cur.id}  ${cur.filename}`;
+  $("info").textContent = [cur.cam, cur.tod.replace(/^(\d\d)(\d\d)(\d\d)$/, "$1:$2:$3"), cur.role, cur.rating ? `rating ${cur.rating}` : "", cur.summary].filter(Boolean).join(", ");
+  drawList(); drawTime(); drawBar(); drawRows();
+}
+
+/* ---------- timeline: click or drag to seek, drag the grips to trim ---------- */
+$("time").addEventListener("pointerdown", e => {
+  if (!ready() || e.button) return;
+  e.preventDefault();
+  const box = $("time").getBoundingClientRect();
+  const at = ev => clamp((ev.clientX - box.left) / box.width * cur.dur);
+  const edge = e.target.dataset.edge, sec = picked;
+  video.pause(); stopAt = null; dragging = true;
+  if (!edge) {
+    const hit = (cur.sections || []).find(s => at(e) >= s.in && at(e) <= s.out) || null;
+    if (hit !== picked) { picked = hit; drawTime(); drawRows(); }
+    video.currentTime = at(e);
+  }
+  let moved = false;
+  const move = ev => {
+    if (!edge) { video.currentTime = at(ev); return; }
+    if (moveEdge(sec, edge, at(ev))) { moved = true; video.currentTime = sec[edge]; drawTime(); drawRows(); }
+  };
+  const up = () => {
+    dragging = false;
+    removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
+    if (moved) changed();
+  };
+  addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
+});
+
+/* ---------- transport ---------- */
+function toggle() { if (!ready()) return; stopAt = null; video.paused ? video.play() : video.pause(); }
+function seek(d) { if (ready()) { video.pause(); stopAt = null; video.currentTime = clamp(video.currentTime + d); } }
+function stepFrame(dir) {
+  if (!ready()) return;
+  video.pause(); stopAt = null;
+  // Aim at the middle of a frame: a time on the border can show the frame before it.
+  const frame = Math.floor(video.currentTime * cur.fps + 0.01) + dir;
+  video.currentTime = clamp((frame + 0.5) / cur.fps);
+}
+(function tick() {
+  if (cur && !video.paused) {
+    if (stopAt !== null && video.currentTime >= stopAt) { video.pause(); video.currentTime = stopAt; stopAt = null; }
+    moveHead();
+  }
+  requestAnimationFrame(tick);
+})();
+for (const ev of ["seeked", "timeupdate"]) video.addEventListener(ev, moveHead);
+for (const ev of ["play", "pause"]) video.addEventListener(ev, drawBar);
+
+$("play").onclick = toggle; $("in").onclick = setStart; $("out").onclick = setEnd;
+$("whole").onclick = () => { if (ready()) addSection(0, cur.dur); };
+$("none").onclick = toggleNone; $("prev").onclick = () => step(-1); $("next").onclick = () => step(1);
+$("rate").onchange = () => { video.playbackRate = Number($("rate").value); $("rate").blur(); };
+$("filter").onchange = () => { drawList(); $("filter").blur(); };
+$("hide").onchange = drawList;
+// After a mouse click, give the keyboard back to the shortcuts.
+addEventListener("click", e => { if (e.detail) e.target.closest("button, input[type=checkbox]")?.blur(); });
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || !cur || dragging) return;
+  const t = e.target;
+  if (t.matches("input:not([type=checkbox])")) { if (e.key === "Enter" || e.key === "Escape") t.blur(); return; }
+  if (t.matches("select") || (t.matches("button, input") && (e.key === " " || e.key === "Enter"))) return;
+  const act = {
+    " ": toggle, i: setStart, o: setEnd, x: toggleNone, n: () => step(1), p: () => step(-1),
+    w: () => $("whole").click(), j: () => seek(-5), l: () => seek(5), k: toggle,
+    arrowleft: () => e.shiftKey ? seek(-1) : stepFrame(-1), arrowright: () => e.shiftKey ? seek(1) : stepFrame(1),
+    delete: () => { if (picked) remove(picked); },
+    escape: () => { pending = null; drawTime(); drawBar(); },
+  }[e.key.toLowerCase()];
+  if (act) { e.preventDefault(); act(); }
+});
+
+(async () => {
+  try {
+    const res = await fetch("/api/clips"), data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    clips = data.clips;
+  } catch (err) { $("name").textContent = "Clip review"; return showWait(`Cannot load the clips: ${err.message}`); }
+  const wanted = clips.find(c => `#${c.id}` === location.hash);
+  open(wanted || visible().find(c => !c.sections) || visible()[0] || clips[0]);
+})();
+</script>
+</body>
+</html>

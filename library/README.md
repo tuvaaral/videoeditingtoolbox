@@ -1,6 +1,6 @@
 # Library Directory
 
-This directory holds the three JSON databases that describe your raw footage.
+This directory holds the JSON databases that describe your raw footage.
 Generate starter files automatically with:
 
 ```bash
@@ -14,11 +14,13 @@ python scripts/ingest_footage.py --raw-dir /path/to/your/footage --scan-speech -
      `filename`, `rel_path`, recording `date`/`tod`, detected `cam` tag
      (`OSMO`, `GOPRO`, `DRONE`, `PHONE`, `CAM`), `width`, `height`, `fps`,
      `color_transfer`, `is_hlg`, `src_dur`, and `has_speech_raw`.
-   - Re-run `scripts/ingest_footage.py` whenever new clips are added.
+   - Re-run `scripts/ingest_footage.py` whenever new clips are added. Clip UIDs are
+     permanent: known files keep theirs and new files get the next free numbers.
+     `idx` holds the recording order.
 
 2. `editorial.json` (human/agent-vetted)
    - Per-clip editorial annotations: `day_num`, `role` (`a_roll`, `b_roll`,
-     `hybrid`, `discard`), `rating` (1–5), optional `crop`, `recommended_speed`,
+     `hybrid`, `discard`), `rating` (1–5), optional `crop`, `focus_x`, `recommended_speed`,
      `landmark_hint`, `lens_issues` (`[{in, out, kind}]`), `best_windows`
      (`[{in, out, kind, note}]`), and `visual_summary`.
    - Visual vetting contact sheets and 1 fps strips are generated via:
@@ -37,3 +39,10 @@ python scripts/ingest_footage.py --raw-dir /path/to/your/footage --scan-speech -
      python scripts/align_source_subs.py --unaligned-used
      ```
    - Cues marked `"status": "verified"` are never overwritten by the aligner.
+
+4. `selects.json` (optional, marked by the user)
+   - The sections of each clip that the user wants in the edit: `[{in, out, note}]`
+     in source-clip seconds. An empty list means that there is nothing to use in the
+     clip; a clip without an entry has not been reviewed.
+   - Written by `python scripts/review_clips.py` only. Ingest never changes it, and
+     `build.py --validate` warns when an edit goes outside the marks.

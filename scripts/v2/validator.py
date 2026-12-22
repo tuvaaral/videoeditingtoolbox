@@ -16,6 +16,7 @@ from typing import Iterable
 from . import models, paths
 from .models import (
     Beat,
+    ClipSection,
     EditorialClip,
     FilmManifest,
     SourceSubtitleCue,
@@ -26,6 +27,7 @@ from .models import (
 EPS = 1e-6
 MIN_VIDEO_SLICE_S = 1.0
 CLIP_OVERLAP_TOL_S = 0.05
+SELECTS_TOL_S = 0.1  # Frame snapping may move an edge slightly past a marked section.
 
 
 @dataclass
@@ -126,6 +128,36 @@ def _check_lens_issues(
             )
 
 
+def _check_focus_x(ctx: str, focus_x: float | None, errors: list[str]) -> None:
+    if focus_x is not None and not 0.0 <= focus_x <= 1.0:
+        errors.append(f"{ctx}: focus_x must be between 0 (left) and 1 (right), got {focus_x}")
+
+
+def _check_selects(
+    ctx: str,
+    clip_id: str,
+    src_in: float,
+    src_out: float,
+    selects: dict[str, list[ClipSection]],
+    warnings: list[str],
+) -> None:
+    """Warn when an edit uses a reviewed clip outside the sections the user marked."""
+    sections = selects.get(clip_id)
+    if sections is None:
+        return
+    used = f"{ctx}: clip {clip_id!r} [{src_in:.2f}s, {src_out:.2f}s]"
+    if not sections:
+        warnings.append(f"{used}: the user marked nothing to use in this clip")
+        return
+    covered = src_in
+    for sec in sorted(sections, key=lambda s: s.in_s):
+        if sec.in_s <= covered + SELECTS_TOL_S:
+            covered = max(covered, sec.out_s)
+    if covered < src_out - SELECTS_TOL_S:
+        marked = ", ".join(f"[{s.in_s:.2f}s, {s.out_s:.2f}s]" for s in sections)
+        warnings.append(f"{used} goes outside the sections the user marked: {marked}")
+
+
 def _check_aroll_subtitles(
     ctx: str,
     beat: Beat,
@@ -216,8 +248,13 @@ def validate_project(
     units: list[UnitTimeline],
     library: tuple,
     probe_music: bool = True,
+    selects: dict[str, list[ClipSection]] | None = None,
 ) -> ValidationReport:
-    """Validate film manifest, unit timelines, and library against all project rules."""
+    """Validate film manifest, unit timelines, and library against all project rules.
+
+    `selects` holds the user's marked sections; edits outside them give warnings.
+    """
+    selects = selects or {}
     if len(library) != 3:
         raise ValueError(f"Expected 3-tuple library (technical, editorial, subtitles), got {len(library)}")
     technical: dict[str, TechnicalClip] = library[0]
@@ -226,6 +263,13 @@ def validate_project(
 
     errors: list[str] = []
     warnings: list[str] = []
+
+    d_w, d_h = film.delivery.width, film.delivery.height
+    if d_w * 9 != d_h * 16 and d_w * 16 != d_h * 9:
+        shape = "1080x1920" if d_h > d_w else "1920x1080"
+        warnings.append(f"film.json delivery is {d_w}x{d_h}; only 16:9 and 9:16 exist, so it renders as {shape}")
+    for cid, ed in editorial.items():
+        _check_focus_x(f"editorial.json {cid}", ed.focus_x, errors)
 
     seen_units: set[str] = set()
     seen_segments: set[str] = set()
@@ -271,6 +315,7 @@ def validate_project(
                 if beat.id in seen_beats:
                     errors.append(f"{seg_ctx}: duplicate beat id {beat.id!r}")
                 seen_beats.add(beat.id)
+                _check_focus_x(b_ctx, beat.focus_x, errors)
 
                 tech: TechnicalClip | None = None
                 ed: EditorialClip | None = None
@@ -355,11 +400,15 @@ def validate_project(
                             _check_lens_issues(
                                 b_ctx, beat.clip or "", beat.in_s, beat.out_s, ed, warnings
                             )
+                            _check_selects(
+                                b_ctx, beat.clip or "", beat.in_s, beat.out_s, selects, warnings
+                            )
 
                     # Validate cutaways on this beat
                     cw_intervals: list[tuple[float, float, int]] = []
                     for cw_idx, cw in enumerate(beat.cutaways):
                         cw_ctx = f"{b_ctx}/cutaway[{cw_idx}]"
+                        _check_focus_x(cw_ctx, cw.focus_x, errors)
                         cw_tech, cw_ed = _validate_clip_ref(
                             cw_ctx,
                             cw.clip,
@@ -413,6 +462,9 @@ def validate_project(
                                     )
                                 _check_lens_issues(
                                     cw_ctx, cw.clip, cw.in_s, cw_src_out, cw_ed, warnings
+                                )
+                                _check_selects(
+                                    cw_ctx, cw.clip, cw.in_s, cw_src_out, selects, warnings
                                 )
                         else:
                             cw_src_out = None
@@ -761,12 +813,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         base_dir = args.film.parent if args.film is not None else None
         units = models.load_all_units(film, base_dir=base_dir)
         library = models.load_library(args.library_dir)
+        selects = models.load_selects(
+            args.library_dir / "selects.json" if args.library_dir is not None else None
+        )
     except ValueError as exc:
         print(f"Validation FAILED (load error): {exc}", file=sys.stderr)
         return 1
 
     report = validate_project(
-        film, units, library, probe_music=not args.no_probe_music
+        film, units, library, probe_music=not args.no_probe_music, selects=selects
     )
     print(_format_report(report))
     return 0 if report.ok else 1

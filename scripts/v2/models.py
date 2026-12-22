@@ -113,12 +113,22 @@ class EditorialClip:
     role: str = "b_roll"
     rating: int = 3
     crop: str | None = None
+    focus_x: float | None = None
     recommended_speed: float = 1.0
     landmark_hint: str | None = None
     lens_issues: list[LensIssue] = field(default_factory=list)
     best_windows: list[BestWindow] = field(default_factory=list)
     visual_summary: str = ""
     used_in_v1: bool = False
+
+
+@dataclass
+class ClipSection:
+    """A part of a clip the user marked for the edit (scripts/review_clips.py)."""
+
+    in_s: float  # JSON key: "in"
+    out_s: float  # JSON key: "out"
+    note: str = ""
 
 
 @dataclass
@@ -148,6 +158,7 @@ class Cutaway:
     ambience_db: float | None = -16.0
     audio_in: float | None = None
     crop: str | None = None
+    focus_x: float | None = None
     stabilize: bool = False
 
 
@@ -165,6 +176,7 @@ class Beat:
     l_cut_s: float = 0.0
     cutaways: list[Cutaway] = field(default_factory=list)
     crop: str | None = None
+    focus_x: float | None = None
     stabilize: bool = False
     suppress_subtitles: bool = False
     subtitle_ids: list[str] | None = None
@@ -270,6 +282,9 @@ class FilmManifest:
     whisper_prompt: str = ""
     youtube_intro: list[str] = field(default_factory=list)
     thumbnail: dict[str, Any] | None = None
+    # Ids from styles.json, set by choose_style.py.
+    style: str | None = None
+    target: str | None = None
 
     def resolved_output_slug(self) -> str:
         """Return explicit output_slug if configured, else a sanitized project slug."""
@@ -322,6 +337,8 @@ class FilmManifest:
             whisper_prompt=_opt_str(data, "whisper_prompt", ""),
             youtube_intro=yt_intro,
             thumbnail=dict(thumb_val) if thumb_val is not None else None,
+            style=_opt_str_or_none(data, "style"),
+            target=_opt_str_or_none(data, "target"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -341,6 +358,10 @@ class FilmManifest:
             payload["youtube_intro"] = list(self.youtube_intro)
         if self.thumbnail is not None:
             payload["thumbnail"] = dict(self.thumbnail)
+        if self.style is not None:
+            payload["style"] = self.style
+        if self.target is not None:
+            payload["target"] = self.target
         payload["delivery"] = _delivery_to_dict(self.delivery)
         payload["target_runtime_min"] = list(self.target_runtime_min)
         payload["units"] = list(self.units)
@@ -371,6 +392,7 @@ class VideoSlice:
     height: int = 0
     is_hlg: bool = False
     crop: str | None = None
+    focus_x: float = 0.5
     stabilize: bool = False
     title: str | None = None
     lines: list[str] = field(default_factory=list)
@@ -701,6 +723,7 @@ def _editorial_from_dict(d: dict[str, Any], path: Path, cid: str) -> EditorialCl
         role=str(d["role"]),
         rating=int(d["rating"]),
         crop=_opt_str_or_none(d, "crop"),
+        focus_x=float(d["focus_x"]) if d.get("focus_x") is not None else None,
         recommended_speed=_opt_float(d, "recommended_speed", 1.0),
         landmark_hint=_opt_str_or_none(d, "landmark_hint"),
         lens_issues=issues,
@@ -711,7 +734,7 @@ def _editorial_from_dict(d: dict[str, Any], path: Path, cid: str) -> EditorialCl
 
 
 def _editorial_to_dict(c: EditorialClip) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "day_num": c.day_num,
         "segment_hint": c.segment_hint,
         "role": c.role,
@@ -724,6 +747,9 @@ def _editorial_to_dict(c: EditorialClip) -> dict[str, Any]:
         "visual_summary": c.visual_summary,
         "used_in_v1": c.used_in_v1,
     }
+    if c.focus_x is not None:
+        out["focus_x"] = c.focus_x
+    return out
 
 
 def _sub_cue_from_dict(d: dict[str, Any], path: Path, ctx: str) -> SourceSubtitleCue:
@@ -838,6 +864,56 @@ def save_subtitles_source(
     return _write_json(target, payload)
 
 
+def _clip_section_from_dict(d: dict[str, Any], path: Path, ctx: str) -> ClipSection:
+    _require_keys(d, ("in", "out"), path, ctx, non_null=True)
+    return ClipSection(
+        in_s=float(d["in"]), out_s=float(d["out"]), note=_opt_str(d, "note", "")
+    )
+
+
+def clip_section_to_dict(s: ClipSection) -> dict[str, Any]:
+    return {"in": s.in_s, "out": s.out_s, "note": s.note}
+
+
+def load_selects(path: Path | str | None = None) -> dict[str, list[ClipSection]]:
+    """Load the user's marked sections; an absent file means that nothing is reviewed.
+
+    A clip without an entry has not been reviewed. A clip with an empty list has been
+    reviewed and has nothing to use.
+    """
+    target = Path(path) if path is not None else paths.SELECTS_JSON
+    if not target.is_file():
+        return {}
+    target, data = _read_json(target)
+    _check_schema_version(data, target)
+    _require_keys(data, ("clips",), target)
+    clips_raw = data["clips"]
+    if not isinstance(clips_raw, dict):
+        raise ValueError(f"{target}: 'clips' must be an object")
+    return {
+        str(cid): [
+            _clip_section_from_dict(item, target, f"clips[{cid!r}][{idx}]")
+            for idx, item in enumerate(_require_list(raw, f"clips[{cid!r}]", target))
+        ]
+        for cid, raw in clips_raw.items()
+    }
+
+
+def save_selects(
+    clips: dict[str, list[ClipSection]], path: Path | str | None = None
+) -> Path:
+    target = Path(path) if path is not None else paths.SELECTS_JSON
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "clips": {
+            cid: [clip_section_to_dict(s) for s in clips[cid]] for cid in sorted(clips)
+        },
+    }
+    # Written on every mark, so an interrupted write must not damage the file.
+    tmp = _write_json(target.with_suffix(".json.tmp"), payload)
+    return tmp.replace(target)
+
+
 def load_library(
     library_dir: Path | str | None = None,
 ) -> tuple[
@@ -876,6 +952,7 @@ def _cutaway_from_dict(d: dict[str, Any], path: Path, ctx: str) -> Cutaway:
         ambience_db=ambience_db,
         audio_in=float(d["audio_in"]) if d.get("audio_in") is not None else None,
         crop=_opt_str_or_none(d, "crop"),
+        focus_x=float(d["focus_x"]) if d.get("focus_x") is not None else None,
         stabilize=bool(d.get("stabilize", False)),
     )
 
@@ -893,6 +970,8 @@ def _cutaway_to_dict(c: Cutaway) -> dict[str, Any]:
         out["audio_in"] = c.audio_in
     if c.crop is not None:
         out["crop"] = c.crop
+    if c.focus_x is not None:
+        out["focus_x"] = c.focus_x
     if c.stabilize:
         out["stabilize"] = True
     return out
@@ -936,6 +1015,7 @@ def _beat_from_dict(d: dict[str, Any], path: Path, ctx: str) -> Beat:
         l_cut_s=_opt_float(d, "l_cut_s", 0.0),
         cutaways=cutaways,
         crop=_opt_str_or_none(d, "crop"),
+        focus_x=float(d["focus_x"]) if d.get("focus_x") is not None else None,
         stabilize=bool(d.get("stabilize", False)),
         suppress_subtitles=bool(d.get("suppress_subtitles", False)),
         subtitle_ids=[str(x) for x in sub_ids_raw] if sub_ids_raw is not None else None,
@@ -951,6 +1031,8 @@ def _beat_from_dict(d: dict[str, Any], path: Path, ctx: str) -> Beat:
 
 def _beat_to_dict(b: Beat) -> dict[str, Any]:
     out: dict[str, Any] = {"id": b.id, "type": b.type}
+    if b.focus_x is not None:
+        out["focus_x"] = b.focus_x
     if b.type in ("a_roll", "b_roll"):
         out["clip"] = b.clip
         out["in"] = b.in_s
@@ -1212,6 +1294,10 @@ def _music_cue_to_dict(c: MusicCue) -> dict[str, Any]:
 
 def _delivery_from_dict(d: dict[str, Any], path: Path, ctx: str) -> DeliverySpec:
     _require_keys(d, ("width", "height", "fps", "target_lufs", "max_tp_db"), path, ctx)
+    try:
+        paths.parse_fps(d["fps"])
+    except ValueError as exc:
+        raise ValueError(f"{path}: {ctx}.fps: {exc}") from None
     return DeliverySpec(
         width=int(d["width"]),
         height=int(d["height"]),
@@ -1277,6 +1363,7 @@ def _video_slice_from_dict(d: dict[str, Any], path: Path, ctx: str) -> VideoSlic
         height=int(d["height"]) if d.get("height") is not None else 0,
         is_hlg=bool(d.get("is_hlg", False)),
         crop=_opt_str_or_none(d, "crop"),
+        focus_x=_opt_float(d, "focus_x", 0.5),
         stabilize=bool(d.get("stabilize", False)),
         title=_opt_str_or_none(d, "title"),
         lines=[str(x) for x in lines_raw],
@@ -1302,6 +1389,7 @@ def _video_slice_to_dict(s: VideoSlice) -> dict[str, Any]:
         "height": s.height,
         "is_hlg": s.is_hlg,
         "crop": s.crop,
+        "focus_x": s.focus_x,
         "stabilize": s.stabilize,
         "title": s.title,
         "lines": list(s.lines),

@@ -25,15 +25,25 @@ SAMPLE_RATE = 48000
 MIN_CACHE_BYTES = 1000
 OUTRO_FALLBACK_TEXT = "END CREDITS (PREVIEW)"
 
-_X264_PARAMS = "keyint=60:min-keyint=30:scenecut=40:stitchable=1:repeat-headers=1"
+_X264_PARAMS = paths.X264_PARAMS
 
 
 def _quality_spec(quality: str) -> tuple[int, int, str, str, Path, int]:
+    w, h = paths.frame_size(quality)
     if quality == "1080p":
-        return (1920, 1080, "16", "medium", paths.VIDEO_1080P_DIR, 3)
-    if quality == "720p":
-        return (1280, 720, "23", "veryfast", paths.VIDEO_720P_DIR, 4)
-    raise ValueError(f"Unsupported quality {quality!r}; expected '720p' or '1080p'")
+        return (w, h, "16", "medium", paths.VIDEO_1080P_DIR, 3)
+    return (w, h, "23", "veryfast", paths.VIDEO_720P_DIR, 4)
+
+
+def _vertical_crop_filter(focus_x: float) -> str:
+    """Cut a 9:16 window out of the picture; focus_x moves it from left (0) to right (1).
+
+    "sar" keeps the cut correct for sources with non-square pixels.
+    """
+    return (
+        "crop=w='min(iw,ih*9/16/sar)':h='min(ih,iw*sar*16/9)'"
+        f":x='(iw-ow)*{focus_x:.4f}':y='(ih-oh)/2'"
+    )
 
 
 def _video_source_kind(sl: VideoSlice) -> str:
@@ -125,6 +135,7 @@ def video_slice_hash(
     source_kind = _video_source_kind(sl)
     payload: dict[str, object] = {
         "v": 1,
+        "fps": paths.FPS_STR,
         "quality": quality,
         "w": w,
         "h": h,
@@ -140,6 +151,8 @@ def video_slice_hash(
         "crop": sl.crop,
         "stabilize": bool(sl.stabilize),
     }
+    if paths.VERTICAL and source_kind in ("clip", "still"):
+        payload["focus_x"] = round(float(sl.focus_x), 4)
     if source_kind == "clip" and sl.rel_path:
         src_path = resolve_video_source(sl.rel_path)
         try:
@@ -237,7 +250,7 @@ def _video_slice_cmd(
             font_path = (
                 paths.FONT_BOLD if Path(paths.FONT_BOLD).is_file() else paths.FONT_MED
             )
-            fontsize = 42 if w >= 1920 else 28
+            fontsize = 42 if quality == "1080p" else 28
             fallback_text = sl.title or OUTRO_FALLBACK_TEXT
             in_args = [
                 "-f",
@@ -257,9 +270,10 @@ def _video_slice_cmd(
         if not src_abs.is_file():
             raise FileNotFoundError(f"Missing still image {src_abs} for {sl.slice_id!r}")
         in_args = ["-i", str(src_abs)]
+        still_x = f":x='(iw-ow)*{float(sl.focus_x):.4f}'" if paths.VERTICAL else ""
         vf = (
             f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,"
-            f"crop={w * 2}:{h * 2},"
+            f"crop={w * 2}:{h * 2}{still_x},"
             f"zoompan=z='1+0.06*on/{sl.n_frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
             f":d={sl.n_frames}:s={w}x{h}:fps={paths.FPS_STR},"
             "eq=brightness=-0.06:contrast=1.04,setsar=1,format=yuv420p"
@@ -290,6 +304,8 @@ def _video_slice_cmd(
             )
         if sl.crop:
             chain.append(f"crop={sl.crop}")
+        if paths.VERTICAL:
+            chain.append(_vertical_crop_filter(float(sl.focus_x)))
         if abs(float(sl.speed) - 1.0) > 1e-3:
             chain.append(f"setpts={1.0 / float(sl.speed):.6f}*(PTS-STARTPTS)")
         chain.extend(
@@ -328,11 +344,11 @@ def _video_slice_cmd(
         "-r",
         paths.FPS_STR,
         "-video_track_timescale",
-        "30000",
+        str(paths.VIDEO_TIMESCALE),
         "-profile:v",
         "high",
         "-level",
-        "4.1",
+        paths.H264_LEVEL,
         "-color_primaries",
         "bt709",
         "-color_trc",

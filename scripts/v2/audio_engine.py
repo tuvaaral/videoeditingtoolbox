@@ -1,4 +1,4 @@
-"""Stage 2/3 dual-stem audio mixer, two-tier RNNoise, EBU R128 master, and loudness verifier."""
+"""Stage 2/3 dual-stem audio mixer, two-tier DeepFilterNet3 denoise, EBU R128 master, and loudness verifier."""
 
 from __future__ import annotations
 
@@ -25,8 +25,10 @@ from .models import (
 __all__ = [
     "SAMPLE_RATE",
     "MIN_CACHE_BYTES",
-    "RNNOISE_LATENCY_SAMPLES",
+    "DENOISE_MIX",
+    "DENOISE_MIX_MUSIC",
     "render_segment_stems",
+    "denoise_stem_a",
     "build_stage3_filtergraph",
     "build_scope_audio_master",
     "verify_loudness",
@@ -34,12 +36,19 @@ __all__ = [
 
 SAMPLE_RATE = 48000
 MIN_CACHE_BYTES = 1000
-RNNOISE_LATENCY_SAMPLES = 480
+# Share of the DeepFilterNet3 output in the speech stem: 0.45 limits noise reduction to
+# about 5 dB, 0.72 (under music) to about 11 dB. The rest is the untouched stem.
+DENOISE_MIX = 0.45
+DENOISE_MIX_MUSIC = 0.72
+# Part of the cache name of a denoised stem: change it when the denoiser or its flags change.
+DENOISE_TAG = "dfn3"
+# deep-filter with --compensate-delay returns the input time-aligned but this much shorter.
+DEEP_FILTER_TAIL_SAMPLES = 1440
 HALF_PI = 1.5707963268
 CLIPPED_EDGE_FADE_S = 0.25
 MUSIC_DUCK_RAMP_S = 0.55
-MUSIC_RNNOISE_IN_S = 1.50
-MUSIC_RNNOISE_OUT_S = 2.00
+MUSIC_DENOISE_IN_S = 1.50
+MUSIC_DENOISE_OUT_S = 2.00
 SPEECH_MERGE_GAP_S = 0.40
 
 
@@ -379,6 +388,94 @@ def render_segment_stems(
     return stem_a, stem_b
 
 
+def denoise_stem_a(stem_a: Path, n_samples: int) -> Path:
+    """Return the cached, fully denoised copy of a speech stem (DeepFilterNet3, same length)."""
+    stem_a = Path(stem_a)
+    out_flac = stem_a.with_name(f"{stem_a.stem}_{DENOISE_TAG}.flac")
+    if _is_cached(out_flac):
+        return out_flac
+
+    df_bin = Path(paths.DEEP_FILTER_BIN)
+    if not df_bin.is_file():
+        raise FileNotFoundError(
+            f"Missing DeepFilterNet binary: {df_bin}. Install it (see README.md), "
+            "set DEEP_FILTER_BIN, or pass --fast-audio to skip denoising."
+        )
+
+    with tempfile.TemporaryDirectory(
+        prefix=f".tmp_denoise_{os.getpid()}_", dir=out_flac.parent
+    ) as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        in_wav = tmp_dir / "stem.wav"
+        df_out_dir = tmp_dir / "out"
+        tmp_flac = tmp_dir / "stem.flac"
+
+        # deep-filter reads only 48 kHz 16-bit WAV and drops the last samples: pad the tail first.
+        res_in = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(stem_a),
+                "-af",
+                f"aresample={SAMPLE_RATE},aformat=sample_fmts=s16:channel_layouts=stereo,"
+                f"apad=pad_len={DEEP_FILTER_TAIL_SAMPLES}",
+                "-c:a",
+                "pcm_s16le",
+                str(in_wav),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res_in.returncode != 0:
+            raise RuntimeError(
+                f"Failed preparing {stem_a.name} for denoising:\n{res_in.stderr.strip()}"
+            )
+
+        res_df = subprocess.run(
+            [str(df_bin), "--compensate-delay", "-o", str(df_out_dir), str(in_wav)],
+            capture_output=True,
+            text=True,
+        )
+        df_wav = df_out_dir / in_wav.name
+        if res_df.returncode != 0 or not df_wav.is_file():
+            raise RuntimeError(
+                f"DeepFilterNet failed on {stem_a.name}:\n{res_df.stderr.strip()}"
+            )
+
+        _run_ffmpeg_atomic(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(df_wav),
+                "-af",
+                f"apad=whole_len={n_samples},atrim=start_sample=0:end_sample={n_samples},"
+                "asetpts=PTS-STARTPTS",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-ac",
+                "2",
+                # Same FLAC format as the stems: the concat demuxer drops files that differ.
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-bits_per_raw_sample",
+                "24",
+                str(tmp_flac),
+            ],
+            tmp_flac,
+            out_flac,
+            f"denoised stem {out_flac.name}",
+        )
+    return out_flac
+
+
 def _collect_speech_windows(plan: CompiledPlan) -> list[tuple[float, float]]:
     windows: list[tuple[float, float]] = []
     for seg in plan.segments:
@@ -407,11 +504,11 @@ def _cue_envelope_expr(cue: ClippedMusicCue) -> str:
     factors: list[str] = []
     if not cue.clipped_start:
         factors.append(
-            f"min(1,max(0,(t-{cue.scope_start_s:.4f})/{MUSIC_RNNOISE_IN_S:.2f}))"
+            f"min(1,max(0,(t-{cue.scope_start_s:.4f})/{MUSIC_DENOISE_IN_S:.2f}))"
         )
     if not cue.clipped_end:
         factors.append(
-            f"min(1,max(0,({cue.scope_end_s:.4f}-t)/{MUSIC_RNNOISE_OUT_S:.2f}))"
+            f"min(1,max(0,({cue.scope_end_s:.4f}-t)/{MUSIC_DENOISE_OUT_S:.2f}))"
         )
     return "*".join(factors) if factors else "1"
 
@@ -434,10 +531,13 @@ def build_stage3_filtergraph(
     *,
     no_music: bool = False,
     fast_audio: bool = False,
-    rnnoise_model: Path | str | None = None,
     active_cues: list[tuple[int, ClippedMusicCue]] | None = None,
 ) -> str:
-    """Build the pure Stage 3 FFmpeg filtergraph string for stem_a, stem_b, and music cues."""
+    """Build the pure Stage 3 FFmpeg filtergraph string for stem_a, stem_b, and music cues.
+
+    Inputs: 0 = stem_a, 1 = stem_b, then the music cues, then (unless fast_audio) the
+    denoised stem_a as the last input.
+    """
     if not plan.segments:
         raise ValueError("CompiledPlan has no segments")
 
@@ -452,8 +552,14 @@ def build_stage3_filtergraph(
     else:
         cues_with_idx = [] if no_music else list(active_cues)
 
-    model_path = Path(rnnoise_model) if rnnoise_model is not None else paths.RNNOISE_MODEL
-    model_esc = _escape_filter_path(model_path)
+    wet_idx = 2 + len(cues_with_idx)
+    stem_fmt = f"aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo"
+    stem_a_tail = (
+        "[a_dry][a_wet]amix=inputs=2:duration=first:normalize=0,"
+        f"apad=whole_len={scope_samples},"
+        f"atrim=start_sample=0:end_sample={scope_samples},"
+        "asetpts=PTS-STARTPTS[stem_a]"
+    )
 
     fc_parts: list[str] = []
     cue_traps = [_cue_envelope_expr(cue) for _, cue in cues_with_idx]
@@ -465,36 +571,36 @@ def build_stage3_filtergraph(
         else "0"
     )
 
-    # Stem A: two-tier RNNoise (unless fast_audio=True) + exact 480-sample latency compensation.
+    # Stem A: dry speech blended with its DeepFilterNet3 copy (unless fast_audio=True).
+    # The copy is sample-aligned, so the blend equals the denoiser's own attenuation limit.
     if fast_audio:
         fc_parts.append(
-            f"[0:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"[0:a]{stem_fmt},"
             f"apad=whole_len={scope_samples},"
             f"atrim=start_sample=0:end_sample={scope_samples},"
             f"asetpts=PTS-STARTPTS[stem_a]"
         )
     elif cues_with_idx:
+        mix_expr = (
+            f"{DENOISE_MIX:.4f}+{DENOISE_MIX_MUSIC - DENOISE_MIX:.4f}*({in_music_expr})"
+        )
         fc_parts.extend(
             [
-                f"[0:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[in_n][in_m]",
-                f"[in_n]arnndn=m='{model_esc}':mix=0.45,volume='1-({in_music_expr})':eval=frame[a_norm]",
-                f"[in_m]arnndn=m='{model_esc}':mix=0.72,volume='{in_music_expr}':eval=frame[a_mus]",
-                "[a_norm][a_mus]amix=inputs=2:duration=first:normalize=0,"
-                f"atrim=start_sample={RNNOISE_LATENCY_SAMPLES},asetpts=PTS-STARTPTS,"
-                f"apad=pad_len={RNNOISE_LATENCY_SAMPLES},"
-                f"atrim=end_sample={scope_samples}[stem_a]",
+                f"[0:a]{stem_fmt},volume='1-({mix_expr})':eval=frame[a_dry]",
+                f"[{wet_idx}:a]{stem_fmt},volume='{mix_expr}':eval=frame[a_wet]",
+                stem_a_tail,
             ]
         )
     else:
-        fc_parts.append(
-            f"[0:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"arnndn=m='{model_esc}':mix=0.45,"
-            f"atrim=start_sample={RNNOISE_LATENCY_SAMPLES},asetpts=PTS-STARTPTS,"
-            f"apad=pad_len={RNNOISE_LATENCY_SAMPLES},"
-            f"atrim=end_sample={scope_samples}[stem_a]"
+        fc_parts.extend(
+            [
+                f"[0:a]{stem_fmt},volume={1.0 - DENOISE_MIX:.4f}[a_dry]",
+                f"[{wet_idx}:a]{stem_fmt},volume={DENOISE_MIX:.4f}[a_wet]",
+                stem_a_tail,
+            ]
         )
 
-    # Stem B: NO arnndn! Clean smooth ambience_duck_db attenuation during music cues.
+    # Stem B: never denoised. Clean smooth ambience_duck_db attenuation during music cues.
     if cues_with_idx:
         amb_losses: list[str] = []
         min_amb_lin = 1.0
@@ -664,8 +770,13 @@ def build_scope_audio_master(
         if not Path(sb).is_file():
             raise FileNotFoundError(f"Missing stem_b for {seg.seg_id}: {sb}")
 
-    if not fast_audio and not paths.RNNOISE_MODEL.is_file():
-        raise FileNotFoundError(f"Missing RNNoise model: {paths.RNNOISE_MODEL}")
+    # Segments without speech have a silent stem_a: reuse it instead of denoising silence.
+    wet_stems: list[Path] = []
+    if not fast_audio:
+        wet_stems = [
+            denoise_stem_a(Path(sa), _segment_samples(seg)) if seg.track_a else Path(sa)
+            for seg, (sa, _) in zip(plan.segments, stem_pairs)
+        ]
 
     cue_inputs: list[str] = []
     active_cues: list[tuple[int, ClippedMusicCue]] = []
@@ -688,7 +799,6 @@ def build_scope_audio_master(
         plan,
         no_music=no_music,
         fast_audio=fast_audio,
-        rnnoise_model=paths.RNNOISE_MODEL,
         active_cues=active_cues,
     )
 
@@ -711,6 +821,15 @@ def build_scope_audio_master(
         )
         fc_path.write_text(fc_text + "\n", encoding="utf-8")
 
+        wet_inputs: list[str] = []
+        if wet_stems:
+            stems_wet_txt = tmp_dir / "stems_a_denoised.txt"
+            stems_wet_txt.write_text(
+                "\n".join(_concat_line(wet) for wet in wet_stems) + "\n",
+                encoding="utf-8",
+            )
+            wet_inputs = ["-f", "concat", "-safe", "0", "-i", str(stems_wet_txt)]
+
         stage3_cmd = [
             "ffmpeg",
             "-y",
@@ -729,6 +848,7 @@ def build_scope_audio_master(
             "-i",
             str(stems_b_txt),
             *cue_inputs,
+            *wet_inputs,
             "-filter_complex_script",
             str(fc_path),
             "-map",

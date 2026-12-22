@@ -21,20 +21,19 @@ __all__ = [
 
 MIN_CACHE_BYTES = 1000
 FADE_DUR_S = 0.45
-TIMESCALE = 30000
-FRAME_PTS_STEP = 1001
+TIMESCALE = paths.VIDEO_TIMESCALE
+FRAME_PTS_STEP = paths.FRAME_PTS_STEP
 MAX_AV_DRIFT_S = 0.033
 MAX_START_TIME_S = 0.001
 
-_X264_PARAMS = "keyint=60:min-keyint=30:scenecut=40:stitchable=1:repeat-headers=1"
+_X264_PARAMS = paths.X264_PARAMS
 
 
 def _quality_spec(quality: str) -> tuple[int, int, str, str, Path]:
+    w, h = paths.frame_size(quality)
     if quality == "1080p":
-        return (1920, 1080, "18", "medium", paths.SEGMENTS_1080P_DIR)
-    if quality == "720p":
-        return (1280, 720, "23", "veryfast", paths.SEGMENTS_720P_DIR)
-    raise ValueError(f"Unsupported quality {quality!r}; expected '720p' or '1080p'")
+        return (w, h, "18", "medium", paths.SEGMENTS_1080P_DIR)
+    return (w, h, "23", "veryfast", paths.SEGMENTS_720P_DIR)
 
 
 def _is_cached(path: Path) -> bool:
@@ -92,12 +91,15 @@ def _preview_overlay_fallback_filters(
     font_bold = _esc_filter_path(Path(_font_path(bold=True)))
     font_med = _esc_filter_path(Path(_font_path(bold=False)))
     enable = f"enable='between(t,{start_s:.3f},{end_s:.3f})'"
+    # The vertical HUD takes two lines, and a vertical picture fits less text on a line.
+    top = 92 if paths.VERTICAL else 56
+    title_size = 26 if paths.VERTICAL else 38
 
     if ov.type == "opening_card":
         title = _esc_drawtext(ov.title or "DOCUMENTARY TITLE")
         filters = [
             f"drawtext=fontfile='{font_bold}':text='{title}'"
-            f":x=(w-text_w)/2:y=(h-text_h)/2-20:fontsize=38:fontcolor=white"
+            f":x=(w-text_w)/2:y=(h-text_h)/2-20:fontsize={title_size}:fontcolor=white"
             f":shadowcolor=black@0.75:shadowx=2:shadowy=2:{enable}"
         ]
         if ov.subtitle:
@@ -126,13 +128,13 @@ def _preview_overlay_fallback_filters(
         )
         filters = [
             f"drawtext=fontfile='{font_bold}':text='{_esc_drawtext(day_str)}'"
-            f":x=28:y=56:fontsize=18:fontcolor=#93c5fd"
+            f":x=28:y={top}:fontsize=18:fontcolor=#93c5fd"
             f":box=1:boxcolor=black@0.65:boxborderw=6:{enable}"
         ]
         if route_str:
             filters.append(
                 f"drawtext=fontfile='{font_bold}':text='{_esc_drawtext(route_str)}'"
-                f":x=28:y=84:fontsize=24:fontcolor=white"
+                f":x=28:y={top + 28}:fontsize=24:fontcolor=white"
                 f":box=1:boxcolor=black@0.65:boxborderw=6:{enable}"
             )
         return filters
@@ -140,7 +142,7 @@ def _preview_overlay_fallback_filters(
     label = ov.label or ov.title or ov.id
     return [
         f"drawtext=fontfile='{font_med}':text='{_esc_drawtext(f'[{label}]')}'"
-        f":x=28:y=56:fontsize=20:fontcolor=white"
+        f":x=28:y={top}:fontsize=20:fontcolor=white"
         f":box=1:boxcolor=black@0.65:boxborderw=6:{enable}"
     ]
 
@@ -157,6 +159,8 @@ def _preview_hud_filters(seg: CompiledSegment) -> list[str]:
         f":box=1:boxcolor=black@0.55:boxborderw=5"
     ]
 
+    # A vertical picture is too narrow for both texts on one line.
+    beat_pos = "x=20:y=48" if paths.VERTICAL else "x=w-tw-20:y=16"
     n_slices = len(seg.video_edl)
     for idx, sl in enumerate(seg.video_edl):
         s = float(sl.tl_local_start)
@@ -184,7 +188,7 @@ def _preview_hud_filters(seg: CompiledSegment) -> list[str]:
 
         filters.append(
             f"drawtext=fontfile='{font_med}':text='{txt}'"
-            f":x=w-tw-20:y=16:fontsize=20:fontcolor=yellow@0.92"
+            f":{beat_pos}:fontsize=20:fontcolor=yellow@0.92"
             f":box=1:boxcolor=black@0.55:boxborderw=5:{enable}"
         )
 
@@ -367,7 +371,7 @@ def render_segment_video(
                         str(ov_path),
                     ]
                 )
-                if (w, h) != (1920, 1080):
+                if (w, h) != paths.frame_size("1080p"):
                     ov_lbl = f"ov{input_idx}"
                     fc_lines.append(
                         f"[{input_idx}:v]scale={w}:{h}:flags=lanczos[{ov_lbl}]"
@@ -455,7 +459,7 @@ def render_segment_video(
             "-profile:v",
             "high",
             "-level",
-            "4.1",
+            paths.H264_LEVEL,
             "-color_primaries",
             "bt709",
             "-color_trc",

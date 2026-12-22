@@ -40,7 +40,7 @@ VALID_SCOPES = frozenset({"full", "day", "segment", "range"})
 
 
 def snap_frames(dur_s: float) -> tuple[int, float]:
-    """Snap a duration in seconds to integer frames at 30000/1001 fps."""
+    """Snap a duration in seconds to integer frames at the delivery frame rate (paths.FPS_STR)."""
     n_frames = max(1, round(dur_s * paths.FPS_VAL))
     return n_frames, n_frames / paths.FPS_VAL
 
@@ -181,6 +181,15 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, 
     return merged
 
 
+def _focus_x(own: float | None, editorial: EditorialClip | None) -> float:
+    """Return a shot's horizontal framing: its own value, else the clip's, else the centre."""
+    if own is not None:
+        return own
+    if editorial is not None and editorial.focus_x is not None:
+        return editorial.focus_x
+    return 0.5
+
+
 def _compile_segment(
     unit: UnitTimeline,
     seg: Segment,
@@ -233,6 +242,7 @@ def _compile_segment(
                     height=delivery_h,
                     is_hlg=False,
                     crop=None,
+                    focus_x=_focus_x(beat.focus_x, None),
                     title=beat.title if beat.type == "outro_card" else None,
                     lines=list(beat.lines) if beat.type == "outro_card" else [],
                     note=beat.note,
@@ -271,6 +281,7 @@ def _compile_segment(
         tech = technical[beat.clip]
         ed = editorial.get(beat.clip)
         beat_crop = beat.crop if beat.crop is not None else (ed.crop if ed is not None else None)
+        beat_focus = _focus_x(beat.focus_x, ed)
         assert beat.in_s is not None and beat.out_s is not None
 
         resolved_cutaways: list[tuple[int, Cutaway, int, int]] = []
@@ -316,6 +327,7 @@ def _compile_segment(
                     height=tech.height,
                     is_hlg=tech.is_hlg,
                     crop=beat_crop,
+                    focus_x=beat_focus,
                     stabilize=beat.stabilize,
                     note=beat.note,
                 )
@@ -362,6 +374,7 @@ def _compile_segment(
                     height=cw_tech.height,
                     is_hlg=cw_tech.is_hlg,
                     crop=cw_crop,
+                    focus_x=_focus_x(cw.focus_x, cw_ed),
                     stabilize=cw.stabilize,
                 )
             )

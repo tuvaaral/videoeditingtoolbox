@@ -29,6 +29,12 @@ python scripts/ingest_footage.py --raw-dir /path/to/raw_footage --scan-speech --
 # 4. Generate per-day contact sheets & 1 fps vetting strips
 python scripts/vet_clips.py --all-strips
 
+#    (Optional) Watch the clips in a browser and mark the sections you want in the edit
+python scripts/review_clips.py
+
+#    (Optional) Choose the editing style and the target of the film
+python scripts/choose_style.py
+
 # 5. Author days/*.json, validate, and review storyboards
 python scripts/build.py --validate
 python scripts/build.py --storyboard
@@ -49,16 +55,17 @@ All tools run locally and offline on Linux:
 
 | Tool | Role | Notes / Configuration |
 |---|---|---|
-| **FFmpeg 8.x** (`ffmpeg`, `ffprobe`) | Cutting, HLG→Rec.709 tonemapping, cropping, compositing, ASS burn-in, dual-stem audio mixing, EBU R128 mastering, lossless concat | System binary (`libx264`, `libvpx-vp9`, `aac`, `ass`, `arnndn`, `loudnorm`, `alimiter`) |
+| **FFmpeg 8.x** (`ffmpeg`, `ffprobe`) | Cutting, HLG→Rec.709 tonemapping, cropping, compositing, ASS burn-in, dual-stem audio mixing, EBU R128 mastering, lossless concat | System binary (`libx264`, `libvpx-vp9`, `aac`, `ass`, `loudnorm`, `alimiter`) |
 | **Python 3.12 venv** | Pipeline orchestration, validation, subtitle projection, thumbnail generation | Packages: `faster-whisper`, `Pillow`, `numpy` |
 | **faster-whisper** (`small` / `medium`, CPU `int8`) | Fast full-footage speech scan (`small`) and word-level alignment (`medium`) | Always decode via FFmpeg to 16 kHz mono WAV → numpy `float32` (PyAV loader breaks on some action-cam metadata); works offline with `local_files_only=True` |
-| **RNNoise** (`arnndn` + `sh.rnnn`) | Wind & road noise suppression on speech (`stem_a`) only | Bundled at `assets/models/sh.rnnn`; exact 480-sample latency trim applied |
+| **DeepFilterNet3** (`deep-filter` 0.5.6 CLI) | Wind & road noise suppression on speech (`stem_a`) only, and on the Whisper alignment input | Not bundled: auto-discovered via `DEEP_FILTER_BIN` env var, `./tools/deepfilternet/deep-filter`, `../tools/deepfilternet/deep-filter`, or `PATH`; runs on CPU, reads 48 kHz 16-bit WAV only |
 | **HyperFrames + Playwright Chromium** | HTML/CSS/GSAP motion graphics (opening title, day cards, location badges, outro credits) | Auto-discovered by `paths.py` (`~/.npm/_npx/.../hyperframes` or `PATH`, `~/.cache/ms-playwright/...`); always run with `--no-browser-gpu` and `HYPERFRAMES_CHROME_SANDBOX=0` |
 | **Gyroflow CLI v1.7.1+** | GPU Vulkan 3D optical stabilization for action-cam footage (DJI Osmo, GoPro, etc.) | Auto-discovered via `GYROFLOW_BIN` env var, `./tools/gyroflow/Gyroflow/gyroflow`, `../tools/gyroflow/Gyroflow/gyroflow`, or `PATH`; set `GYROFLOW_LD_PATH` if `libc++.so.1` lives in a non-standard path (e.g. `/usr/lib64/rocm/llvm/lib`) |
 
 Optional environment overrides supported by `scripts/v2/paths.py`:
 - `VIDEO_RAW_MEDIA_ROOT` — overrides `raw_media_root` from `film.json`
 - `GYROFLOW_BIN` / `GYROFLOW_LD_PATH` — custom Gyroflow binary or `LD_LIBRARY_PATH`
+- `DEEP_FILTER_BIN` — custom DeepFilterNet `deep-filter` binary
 - `VIDEO_FONT_BOLD` / `VIDEO_FONT_MED` — custom `.ttf` fonts for thumbnail generation
 
 ---
@@ -74,18 +81,20 @@ project/
 ├── library/                     # Clip truth (populated once, refined during vetting)
 │   ├── technical.json           # Immutable ffprobe metadata (duration, fps, codec, HLG flag, camera)
 │   ├── editorial.json           # Human/AI vetting: role, rating, lens_issues, best_windows, crops, visual_summary
-│   └── subtitles_source.json    # Source-clip-anchored primary/English cues (survive any timeline recut)
+│   ├── subtitles_source.json    # Source-clip-anchored primary/English cues (survive any timeline recut)
+│   └── selects.json             # Optional: sections the user marked for the edit (written by review_clips.py)
 ├── days/                        # Modular edit units (cold open, opening, day1..dayN, outro)
 │   ├── 00_opening.json
 │   ├── 01_day1.json
 │   └── 09_outro.json
 ├── assets/
-│   ├── models/sh.rnnn           # RNNoise speech denoiser model
 │   ├── music/                   # CC-BY 4.0 music files + CREDITS.md
-│   └── graphics/compositions/   # HyperFrames HTML templates (opening, day_stage, landmark_badge, outro)
+│   └── graphics/compositions/   # HyperFrames HTML templates (opening, day_stage, landmark_badge, outro); vertical/ has the 9:16 versions
 ├── scripts/
 │   ├── ingest_footage.py        # Scan raw clips -> library/*.json (+ optional Whisper speech scan)
 │   ├── vet_clips.py             # Contact sheets & 1 fps tonemapped vetting strips
+│   ├── choose_style.py          # Optional: choose the editing style and target from styles.json
+│   ├── review_clips.py          # Optional browser tool: watch clips and mark the sections to use
 │   ├── align_source_subs.py     # Word-level Whisper medium alignment into subtitles_source.json
 │   ├── stabilize_gyroflow.py    # GPU Vulkan Gyroflow batch stabilization into cache/gyroflow/
 │   ├── render_titles.py         # Offline HyperFrames renderer + YouTube thumbnail generator
@@ -109,7 +118,13 @@ Scan your footage directory to create `library/technical.json`, a starter `libra
 python scripts/ingest_footage.py --raw-dir /path/to/raw_footage --scan-speech --language fi
 ```
 
-Use `--dry-run` first to check camera detection and day grouping. Existing verified entries in `editorial.json` and `subtitles_source.json` are preserved unless you pass `--force`.
+Use `--dry-run` first to check camera detection and day grouping. Re-run the command whenever you add footage:
+- **Clip ids are permanent.** A known file keeps its id, its editorial entry and its subtitles, also after it is moved to another subfolder. New files get the next free numbers, so ids follow recording order only on the first ingest (`idx` in `technical.json` always does), and `days/*.json` stays valid.
+- **`day_num` is recomputed** from the recording dates, so an earlier file can shift the day numbers. Re-render the day contact sheets with `vet_clips.py --all-days --force` then.
+- **Missing files keep their entries**, with a warning.
+- **`--force`** resets the editorial entries and subtitles and drops clips whose files are gone. The ids of the remaining clips do not change.
+
+The recording time comes from the file name, then the QuickTime `creationdate` tag, then `creation_time`, then the file's modification time.
 
 ### Phase 2 — 1 fps Visual Vetting (Critical for Quality)
 Never cut blind from filenames or Whisper transcripts alone. Generate per-day contact sheets and 1 fps HLG-tonemapped vetting strips:
@@ -123,6 +138,35 @@ Inspect the strips in `cache/vetting/strips/` and populate `library/editorial.js
 - **`best_windows`:** exact `[in, out]` clean segments so every beat picks the strongest framing.
 - **`lens_issues`:** timestamped `finger`, `raindrop`, `shake`, or `obstruction` ranges (`validator.py` warns whenever an edit overlaps one).
 - **`crop`:** 4K crop expressions (e.g. `iw*0.78:ih*0.78:0:0`) to save great spoken clips that have a finger or strap in one corner without losing 1080p sharpness.
+- **`focus_x`:** only for vertical video: where the subject is, from `0` (left) through `0.5` (centre, the default) to `1` (right). See Phase 3b.
+
+### Phase 2b (Optional) — Mark the Sections to Use
+Watch the clips yourself and mark the parts you want in the film:
+
+```bash
+python scripts/review_clips.py                # all clips
+python scripts/review_clips.py --days 1,2     # or --clips c001,c002
+python scripts/review_clips.py --prepare      # encode all previews first, then exit
+```
+
+The page opens in the browser and works on this computer only. The first time you open a clip, a 720p preview is encoded to `cache/clip_previews/`; the next clip is prepared in the background. Previews take about 20 to 45 MB per minute of footage, and the folder can be deleted at any time.
+
+| Key | Action |
+|---|---|
+| `Space` or `K` | Play or pause |
+| `I` / `O` | Set the start / the end of a section |
+| `W` | Use the whole clip |
+| `X` | Nothing to use in this clip (press again to undo) |
+| `←` `→` | One frame; with `Shift` one second; `J` `L` five seconds |
+| `N` / `P` | Next / previous clip |
+| `Delete` | Remove the selected section |
+
+Click a section to select it, then drag its edges on the timeline or use "Start here" and "End here". A note per section is optional. The timeline also shows the speech cues and the `best_windows` from Phase 2. Every change is saved at once.
+
+The marks go to `library/selects.json`, in source-clip seconds. A clip without an entry has not been reviewed; an empty list means that there is nothing to use. When you write the edit:
+- Take shots from inside the marked sections, and leave out clips marked as nothing to use. The marks are the user's decision and go before `best_windows`.
+- `build.py --validate` warns when a beat or cutaway goes outside the marks. It does not block the render.
+- Only the user's review changes this file. Do not edit it to silence a warning.
 
 ### Phase 3 — Source-Anchored Speech Alignment
 Run `faster-whisper medium` on shortlisted speech clips to align word-level timestamps directly in source-clip seconds (`library/subtitles_source.json`):
@@ -131,7 +175,53 @@ Run `faster-whisper medium` on shortlisted speech clips to align word-level time
 python scripts/align_source_subs.py --all-missing
 ```
 
-Because subtitles are anchored to **source clip seconds** (never global timeline timestamps), you can trim, reorder, or split clips later and `subtitle_engine.py` automatically projects every cue cleanly onto the new timeline. Review any `check: true` cues — for noisy wind-blown segments, extract the clip with FFmpeg (highpass + RNNoise) and verify tough lines by ear.
+Because subtitles are anchored to **source clip seconds** (never global timeline timestamps), you can trim, reorder, or split clips later and `subtitle_engine.py` automatically projects every cue cleanly onto the new timeline. Review any `check: true` cues — for noisy wind-blown segments, extract the clip with FFmpeg (highpass) and `deep-filter`, and verify tough lines by ear.
+
+### Phase 3b (Optional) — Choose the Style and Target
+The style says how the film is cut; the target says who it is for and how long it is. Choose them when you know the material and before you write the edit:
+
+```bash
+python scripts/choose_style.py                                        # asks for both
+python scripts/choose_style.py --style action --target highlight      # sets them directly
+python scripts/choose_style.py --list                                 # all choices
+python scripts/choose_style.py --show                                 # the guide for the current choice
+```
+
+| Style | Typical shot | Idea |
+|---|---|---|
+| `trip_doc` | 4–10 s | The journey day by day, carried by speech |
+| `action` | 1.5–4 s | The strongest action, driven by music |
+| `behind_the_scenes` | 3–9 s | People and mood, with live sound |
+| `cinematic` | 5–12 s | Landscape and calm, few words |
+| `portrait` | 4–12 s | One person or group in their own words |
+| `event_recap` | 2.5–6 s | The event in order, up to the result |
+
+| Target | Length | For |
+|---|---|---|
+| `teaser` | 0.5–1 min | Making people want to see the full film |
+| `highlight` | 2–5 min | Sharing online |
+| `reel` (vertical) | 0.25–0.75 min | One moment for Instagram Reels, TikTok or YouTube Shorts |
+| `long_reel` (vertical) | 1–3 min | A small story for the same places |
+| `story` (vertical) | 0.25–1 min | A quick update for people who already follow you |
+| `short_film` | 8–15 min | One story on YouTube or Vimeo |
+| `full_film` | 15–30 min | The whole story on YouTube |
+| `home_screening` | 20–45 min | The people who were there |
+
+- The choice is saved in `film.json` as `style` and `target`. A new target also sets `target_runtime_min`, which you can change by hand afterwards, and the picture shape (`delivery.width` and `delivery.height`).
+- When you write the edit, follow the guide from `--show`: structure, pictures, speech, music, titles, opening and subtitles. An agent asks the user to choose when `film.json` has no style or target; it does not choose for them. The user's own wishes go before the guide.
+- `build.py --validate` and `--storyboard` compare the typical (median) shot length with the style and warn when the cut is faster or slower. The rest of the guide is advice that no script checks. Only the picture shape changes a render.
+- The choices are in `styles.json`. Edit them or add your own; the scripts pick them up.
+- In `styles.json`, `"frame": "vertical"` makes a target vertical. Without it, the target is 16:9.
+
+#### Vertical video (9:16)
+With a vertical target, every render is 1080×1920 (previews 720×1280), and the file names contain `_vertical`, so the 16:9 files stay.
+
+- **Framing:** the pipeline cuts a 9:16 window from each picture. It shows about a third of the width of a 16:9 clip. Set `focus_x` on a beat, a cutaway or an editorial clip: `0` is left, `0.5` centre, `1` right. The beat's or cutaway's own value goes before the clip's value.
+- **The window does not move** during a shot. Choose shots where the subject stays in one place, or split the shot into two beats with different `focus_x` values.
+- **Sharpness:** a 1080p clip is enlarged about 1.8 times, so it looks softer than in 16:9. A 4K clip stays sharp.
+- **Titles and subtitles** have their own vertical layout. They stay out of the top 270, bottom 670, right 120 and left 65 pixels, where the apps usually show their own buttons and texts. These margins are estimates, and the apps change them. Run `render_titles.py` again after you change to a vertical target; the vertical titles are kept in `cache/titles_vertical/`.
+- **Keep the long film:** a reel normally needs its own shorter edit. Make it in a copy of the project folder, with `cache/` and `out/` left out. To try one segment of the long film as a vertical video, choose a vertical target and run `build.py --segment <segment_id> --final`, then choose the old target again.
+- No YouTube thumbnail is made for a vertical film.
 
 ### Phase 4 — Modular Story Authoring (Days → Segments → A+B Roll)
 Structure the film in `film.json` + modular unit files under `days/`:
@@ -192,8 +282,8 @@ python scripts/build.py --full --preview
 Other `build.py` options:
 - `--segment`, `--day`, and `--range` require `--preview` or `--final`; without a scope flag the scope is `--full`.
 - `--no-music` leaves music cues out of the audio master.
-- `--fast-audio` skips RNNoise in the audio master for a quicker turnaround.
-- `--verify-seam` renders a short 1080p fixture from the first clips in `library/technical.json` and checks the concat seam (frame count, A/V drift, loudness).
+- `--fast-audio` skips DeepFilterNet speech denoising in the audio master for a quicker turnaround (and needs no `deep-filter` binary).
+- `--verify-seam` renders a short 1080p fixture from the first clips in `library/technical.json` with usable sound and checks the concat seam (frame count, A/V drift, loudness).
 
 ### Phase 7 — Whole-Film Audio Continuity Audit
 Before final mastering, run `audit_audio.py` on the preview or final MP4 to catch subtle audio rough edges automatically:
@@ -204,7 +294,7 @@ python scripts/audit_audio.py --mp4 out/previews/full_720p.mp4
 
 What to watch for:
 - **Cutaway → B-roll on the same continuous clip:** Match `cutaway.ambience_db` and the following `b_roll.audio_gain_db` (e.g. both `-9.0 dB`) so ambience doesn't jump instantaneously mid-shot.
-- **Loud non-music action-cam B-roll (`RMS > -17 dB`):** Un-denoised handlebar/action-cam wind or road roar can sound louder than RNNoised speech right beside it; trim `audio_gain_db` by `-4` to `-8 dB`.
+- **Loud non-music action-cam B-roll (`RMS > -17 dB`):** Un-denoised handlebar/action-cam wind or road roar can sound louder than denoised speech right beside it; trim `audio_gain_db` by `-4` to `-8 dB`.
 - **Speech tails during music cues:** If an `a_roll` beat has a long silent tail after the last line, split it on a frame boundary into `a_roll` (speech) + `b_roll` (tail, with low `audio_gain_db` like `-24 dB` if noisy) so music rises right when speech ends without bringing wind noise up with it.
 
 When tweaking audio gains or music levels only, use **`--audio-only`** to re-master Stage 3 audio and losslessly remux in ~2 minutes with zero video re-encoding:
@@ -225,7 +315,7 @@ python scripts/build.py --full --final
 ```
 
 Outputs in `out/`:
-- `{slug}_1080p_nosubs.mp4` / `{slug}_1080p.mp4` — `1920×1080`, `30000/1001` CFR H.264 High L4.1 (`bt709`, `+faststart`), stereo AAC 256 kbps, two-pass EBU R128 (`-14.0 ± 0.5 LUFS`, `TP ≤ -1.0 dBFS`).
+- `{slug}_1080p_nosubs.mp4` / `{slug}_1080p.mp4` — `1920×1080`, CFR at `film.json` `delivery.fps` (default `30000/1001`), H.264 High L4.1 (`bt709`, `+faststart`), stereo AAC 256 kbps, two-pass EBU R128 (`-14.0 ± 0.5 LUFS`, `TP ≤ -1.0 dBFS`). With a vertical target the size is `1080×1920` and the name is `{slug}_vertical_1080p.mp4`.
 - `{slug}_{language}.srt` (primary language from `film.json`, e.g. `_fi.srt`) and `{slug}_en.srt` — matching cue counts. The cue text field in `library/subtitles_source.json` is named `fi` whatever the language.
 - `youtube_description.txt` — exact `MM:SS` chapters starting at `00:00 Intro` + CC-BY 4.0 music attributions.
 - `{slug}_thumbnail_1280x720.jpg` — generated if `thumbnail` is configured in `film.json`.
@@ -242,9 +332,9 @@ Outputs in `out/`:
 
 These subtle issues are already solved in `scripts/v2/`:
 
-1. **Zero-B-frame stitchable CFR (`video_engine.py`):** Every segment encodes with `-bf 0 -fps_mode cfr -r 30000/1001 -video_track_timescale 30000 -x264-params "keyint=60:min-keyint=30:scenecut=40:stitchable=1:repeat-headers=1"`. Final assembly is a lossless `-c copy` concat with `|v - a| ≈ 0.0001s` and exact `1001`-tick PTS steps.
+1. **Zero-B-frame stitchable CFR (`video_engine.py`):** Every segment encodes with (values for `30000/1001` fps) `-bf 0 -fps_mode cfr -r 30000/1001 -video_track_timescale 30000 -x264-params "keyint=60:min-keyint=30:scenecut=40:stitchable=1:repeat-headers=1"`. Final assembly is a lossless `-c copy` concat with `|v - a| ≈ 0.0001s` and exact `1001`-tick PTS steps. The rate, timescale, PTS step and GOP length all derive from `film.json` `delivery.fps` in `paths.py`; choose the main camera's rate (e.g. `"25"`) before you start editing, because beats snap to its frames.
 2. **Eliminating mid-stream audio PTS jumps (`audio_engine.py`):** Always use `asetpts=N/SR/TB` (never `PTS-STARTPTS` alone after `loudnorm`/concat) + `atrim=start_sample=0:end_sample={scope_samples}` so AAC stays sample-locked across all segment seams.
-3. **Dual-stem audio separation (`audio_engine.py`):** Speech (`stem_a`) gets two-tier RNNoise (`mix=0.45` normally, `mix=0.72` during music) with exact 480-sample latency compensation; ambience (`stem_b`) gets **zero RNNoise** (prevents metallic gating on rivers/wind) and clean `-5 dB` ducking during music.
+3. **Dual-stem audio separation (`audio_engine.py`):** Speech (`stem_a`) is denoised per segment with DeepFilterNet3 (cached next to the stem as `*_a_dfn3.flac`) and blended with the untouched stem: 45 % denoised normally (about 5 dB noise reduction), 72 % during music (about 11 dB), set by `DENOISE_MIX` and `DENOISE_MIX_MUSIC`; ambience (`stem_b`) gets **zero denoising** (prevents metallic gating on rivers/wind) and clean `-5 dB` ducking during music.
 4. **Post-resample brickwall true-peak limiter (`audio_engine.py`):** FFmpeg `loudnorm` runs internally at 192 kHz, and downsampling to 48 kHz + 256k AAC coding can ring sharp transients above `-1.0 dBFS`. Running `alimiter=limit=-2.0dB:attack=2:release=50:level=disabled:latency=true` **after** `aresample=48000` keeps post-AAC true peak cleanly around `-1.2` to `-1.4 dBFS` with zero delay shift.
 5. **Action-cam RockSteady/EIS clips & Gyroflow (`stabilize_gyroflow.py`):** When in-camera EIS (`eis_status: 1`) is enabled on DJI Osmo cameras, raw IMU gyro data is omitted (`raw_imu: []`). Gyroflow v1.7.1 stabilizes these cleanly via **Vulkan 3D optical flow** (`--optical-correction 100 --optical-per-frame`) into 10-bit **HEVC VAAPI** (`H.265/HEVC` — default H.264 GPU encoding fails on 10-bit inputs) at native 4K so crop headroom is preserved.
 6. **Phone HLG HDR → Rec.709 SDR (`media.py`, `vet_clips.py`):** HLG phone clips (`arib-std-b67`) are automatically tonemapped via `zscale` + `tonemap=hable` to `bt709` so colors match SDR action-cam footage.
@@ -255,7 +345,7 @@ These subtle issues are already solved in `scripts/v2/`:
 
 ## 6. Running the Toolbox Self-Test
 
-After cloning or modifying scripts in `scripts/`, verify all pipeline invariants in under 0.1s:
+After cloning or modifying scripts in `scripts/`, verify all pipeline invariants in under a second:
 
 ```bash
 python -m unittest -v tests/test_pipeline_integration.py

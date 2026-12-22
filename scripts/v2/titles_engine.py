@@ -61,11 +61,18 @@ def compute_sig(
         "comp": comp_rel,
         "vars": variables,
         "fmt": fmt,
+        "fps": paths.FPS_STR,
         "html_mtime": int(html_path.stat().st_mtime),
     }
     return hashlib.sha1(
         json.dumps(payload, sort_keys=True).encode()
     ).hexdigest()[:10]
+
+
+def _comp_path(name: str) -> str:
+    """Return a composition's path, in its vertical version when the film is vertical."""
+    folder = "compositions/vertical" if paths.VERTICAL else "compositions"
+    return f"{folder}/{name}.html"
 
 
 def _make_job(
@@ -148,7 +155,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                 _make_job(
                     job_id=day_id,
                     kind="day_card",
-                    comp="compositions/day_stage.html",
+                    comp=_comp_path("day_stage"),
                     variables={
                         "day_label": day_label,
                         "route": route,
@@ -171,7 +178,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                         _make_job(
                             job_id=ov.id,
                             kind="opening_card",
-                            comp="compositions/opening.html",
+                            comp=_comp_path("opening"),
                             variables=ov_vars,
                             fmt="webm",
                             out_path=paths.TITLES_CACHE_DIR / f"{ov.id}.webm",
@@ -197,7 +204,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                         _make_job(
                             job_id=ov.id,
                             kind="day_card",
-                            comp="compositions/day_stage.html",
+                            comp=_comp_path("day_stage"),
                             variables={
                                 "day_label": day_label,
                                 "route": route,
@@ -213,7 +220,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                         _make_job(
                             job_id=ov.id,
                             kind="landmark_badge",
-                            comp="compositions/landmark_badge.html",
+                            comp=_comp_path("landmark_badge"),
                             variables={
                                 "label": label,
                                 "duration": _normalize_num(ov.duration),
@@ -232,7 +239,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                         _make_job(
                             job_id=ov.id,
                             kind="outro_card",
-                            comp="compositions/outro.html",
+                            comp=_comp_path("outro"),
                             variables=ov_outro_vars,
                             fmt="mp4",
                             out_path=paths.TITLES_CACHE_DIR / "outro.mp4",
@@ -255,7 +262,7 @@ def collect_title_jobs(units: list[UnitTimeline]) -> list[dict[str, Any]]:
                         _make_job(
                             job_id="outro",
                             kind="outro_card",
-                            comp="compositions/outro.html",
+                            comp=_comp_path("outro"),
                             variables=beat_outro_vars,
                             fmt="mp4",
                             out_path=paths.TITLES_CACHE_DIR / "outro.mp4",
@@ -339,6 +346,9 @@ def build_youtube_thumbnail(
     """Create a 1280x720 YouTube thumbnail from film.thumbnail config, or skip if unconfigured."""
     if film is None or not film.thumbnail:
         print("Skipping YouTube thumbnail: no 'thumbnail' config in film.json.")
+        return None
+    if paths.VERTICAL:
+        print("Skipping YouTube thumbnail: it is 16:9 and the film is vertical.")
         return None
 
     cfg = film.thumbnail

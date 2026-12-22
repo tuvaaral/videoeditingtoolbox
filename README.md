@@ -4,7 +4,7 @@ A template for editing documentary films with code instead of a video editor. Yo
 
 From a folder of raw clips you get:
 
-- a 1080p H.264 master, loudness-normalised for YouTube (-14 LUFS)
+- a 1080p H.264 master, loudness-normalised for YouTube (-14 LUFS), in 16:9 or vertical 9:16 (Instagram Reels, TikTok, YouTube Shorts)
 - subtitle files in the film's language and in English
 - a YouTube description with chapter timestamps and music credits
 - a 1280×720 thumbnail
@@ -21,6 +21,7 @@ Linux, with everything running locally:
 | Python 3.12 with `numpy`, `Pillow` | Everything |
 | `faster-whisper` | Speech scan and subtitle alignment |
 | Node.js with HyperFrames 0.10.20 (`npx hyperframes`) and Playwright Chromium | Animated titles |
+| DeepFilterNet `deep-filter` 0.5.6 | Speech denoising in the audio master and before subtitle alignment |
 | Gyroflow CLI 1.7.1+ | Optional: stabilising action-camera clips |
 
 ```bash
@@ -28,6 +29,17 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install faster-whisper pillow numpy
 ```
+
+`deep-filter` is one self-contained binary (the DeepFilterNet3 model is built in) from the [DeepFilterNet releases](https://github.com/Rikorose/DeepFilterNet/releases/tag/v0.5.6). Put it in `tools/deepfilternet/`, which is gitignored, or point `DEEP_FILTER_BIN` at it:
+
+```bash
+mkdir -p tools/deepfilternet
+curl -L -o tools/deepfilternet/deep-filter \
+  https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-unknown-linux-musl
+chmod +x tools/deepfilternet/deep-filter
+```
+
+Without it, `build.py --fast-audio` still renders, with speech left as recorded.
 
 Titles and the thumbnail use the Inter font from `/usr/share/fonts/rsms-inter-fonts/`. To use other fonts, set `VIDEO_FONT_BOLD` and `VIDEO_FONT_MED` to `.ttf` paths.
 
@@ -63,7 +75,8 @@ The toolbox is designed to be driven by a coding agent such as Claude Code. Open
 The agent can look at frames, write the JSON, run the renders and fix what the validator or the audio audit reports. Some things remain yours:
 
 - **Listen.** The agent cannot hear. Check the subtitle wording against the speech, and judge the music and ambience mix by ear.
-- **Decide the story.** Which moments matter, what order they go in and how long the film is.
+- **Pick the material, if you want to.** `python scripts/review_clips.py` opens the clips in your browser. Mark the sections you want, and the agent builds the edit from them.
+- **Decide the story.** Which moments matter, what order they go in and how long the film is. `python scripts/choose_style.py` lets you choose an editing style (trip documentary, action cut, behind the scenes and so on) and a target (teaser, highlight, web film, home screening), which the agent then follows.
 - **Choose the music** and confirm its license.
 - **Watch the previews.** They show the segment, beat, clip and source timecode on screen, so you can give exact notes such as "d2_s03 b04: cut two seconds earlier".
 
@@ -71,6 +84,8 @@ The agent can look at frames, write the JSON, run the renders and fix what the v
 
 - `scripts/ingest_footage.py` — Scan raw footage into `library/{technical,editorial,subtitles_source}.json` (+ optional Whisper speech scan)
 - `scripts/vet_clips.py` — Generate per-day contact sheets and 1 fps HLG-tonemapped vetting strips
+- `scripts/review_clips.py` — Optional browser tool for watching the clips and marking the sections to use in the edit
+- `scripts/choose_style.py` — Optional choice of editing style and target from `styles.json`, saved in `film.json`
 - `scripts/align_source_subs.py` — Source-clip-anchored `faster-whisper medium` word alignment
 - `scripts/stabilize_gyroflow.py` — GPU Vulkan optical Gyroflow stabilization into `cache/gyroflow/`
 - `scripts/render_titles.py` — Offline HyperFrames motion graphics + YouTube thumbnail generator
@@ -79,4 +94,4 @@ The agent can look at frames, write the JSON, run the renders and fix what the v
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The bundled RNNoise model `assets/models/sh.rnnn` is third-party work with its own terms: see [assets/models/README.md](assets/models/README.md).
+MIT, see [LICENSE](LICENSE). No third-party code or model is bundled; the tools under Requirements are installed separately under their own licenses.

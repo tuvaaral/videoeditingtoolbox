@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "always": [
+    "Do not cut while somebody is speaking. Put the cut in a pause.",
+    "Do not end an action shot just before its peak. Let it run until the action settles.",
+    "Do not put music over good live sound, such as a band, a crowd or a conversation.",
+    "Use the best part of each clip, and stay inside the sections the user marked."
+  ],
+  "styles": {
+    "trip_doc": {
+      "name": "Trip documentary",
+      "summary": "The journey told day by day, carried by what people say.",
+      "suits": ["full_film", "short_film", "home_screening", "long_reel"],
+      "shot_s": [4, 10],
+      "structure": "Chronological. Each day has a goal, a problem or surprise, and an ending. Use day fades between days.",
+      "pictures": "Mix wide views of the place, travel, camp life and faces. Cover long speech with cutaways of what is being said.",
+      "speech": "Speech carries the story. Keep whole thoughts, including pauses that show feeling.",
+      "music": "Little: the opening, one or two travel passages and the ending. Natural sound elsewhere.",
+      "titles": "Opening title, day cards, place badges, end credits."
+    },
+    "action": {
+      "name": "Action cut",
+      "summary": "The strongest action, driven by music.",
+      "suits": ["highlight", "teaser", "short_film", "reel", "story"],
+      "shot_s": [1.5, 4],
+      "structure": "Start with a top moment, drop back to calm, build up, and finish on the best shot. The order of events does not matter.",
+      "pictures": "Action shots only, from varied angles. Slow motion for a few peaks. Hold a big moment longer than the shots around it.",
+      "speech": "Almost none. Short shouts and reactions are fine.",
+      "music": "Throughout. Cut on the beat and put the peaks of the action on the peaks of the music.",
+      "titles": "Opening title and end credits only."
+    },
+    "behind_the_scenes": {
+      "name": "Behind the scenes",
+      "summary": "The people and the mood around the event, not the event itself.",
+      "suits": ["short_film", "full_film", "home_screening", "long_reel", "story"],
+      "shot_s": [3, 9],
+      "structure": "By place or occasion, for example party, waiting, travel. End on a shared moment.",
+      "pictures": "Faces, preparation, jokes, mistakes and crowd. Show many different people.",
+      "speech": "Conversation and remarks as they happened, not interviews. Let jokes reach their end.",
+      "music": "Only over silent or unusable sound. Live sound leads.",
+      "titles": "Opening title and end credits. No day cards."
+    },
+    "cinematic": {
+      "name": "Cinematic mood film",
+      "summary": "Landscape, light and calm, with few words.",
+      "suits": ["short_film", "highlight", "home_screening", "reel"],
+      "shot_s": [5, 12],
+      "structure": "By mood or time of day, for example dawn to dusk. Alternate wide views and details.",
+      "pictures": "Steady, well-lit and well-framed shots. Leave out shaky ones. Slow motion is fine.",
+      "speech": "None, or a few chosen sentences over the pictures.",
+      "music": "One or two slow pieces, with passages of natural sound between them.",
+      "titles": "Small opening title and end credits."
+    },
+    "portrait": {
+      "name": "Portrait",
+      "summary": "One person or a small group, in their own words.",
+      "suits": ["short_film", "full_film", "highlight", "long_reel"],
+      "shot_s": [4, 12],
+      "structure": "Who they are, what they want, what stands in the way, what it means to them. Order the speech by thought, not by date.",
+      "pictures": "Face while they speak, then hands, tools, surroundings and the person at work.",
+      "speech": "Their voice carries the whole film. Do not change the meaning by cutting sentences together.",
+      "music": "Quiet and rare, under pictures without speech.",
+      "titles": "Opening title, a name badge at the first appearance, end credits."
+    },
+    "event_recap": {
+      "name": "Event recap",
+      "summary": "What happened at the event, in order: place, people, competition, result.",
+      "suits": ["highlight", "short_film", "teaser", "reel", "long_reel"],
+      "shot_s": [2.5, 6],
+      "structure": "Set the place, show the preparation, then the event in order, then the result and the celebration.",
+      "pictures": "Wide shots to explain where things are, then participants, spectators and decisive moments.",
+      "speech": "Short comments from participants, commentary and announcements.",
+      "music": "Under the opening, montages and the ending. Live sound at decisive moments.",
+      "titles": "Opening title, a badge for each part of the event, end credits."
+    }
+  },
+  "targets": {
+    "teaser": {
+      "name": "Teaser",
+      "summary": "Makes people want to see the full film.",
+      "runtime_min": [0.5, 1.0],
+      "opening": "The strongest picture in the first 2 seconds, with no title before it.",
+      "subtitles": "Burned in, because many people watch without sound.",
+      "delivery": "End on the film's name. Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final"
+    },
+    "highlight": {
+      "name": "Highlight video",
+      "summary": "A short video to share online.",
+      "runtime_min": [2.0, 5.0],
+      "opening": "A strong moment in the first 5 seconds, then the title.",
+      "subtitles": "Burned in, because many people watch without sound.",
+      "delivery": "Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final"
+    },
+    "reel": {
+      "name": "Reel or Short",
+      "frame": "vertical",
+      "summary": "One moment for Instagram Reels, TikTok or YouTube Shorts.",
+      "runtime_min": [0.25, 0.75],
+      "opening": "The strongest picture in the first second. No title before it.",
+      "subtitles": "Burned in, because many people watch without sound.",
+      "delivery": "One idea only. Let the end lead back to the start, because it plays in a loop. Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final"
+    },
+    "long_reel": {
+      "name": "Long reel",
+      "frame": "vertical",
+      "summary": "A small story for Instagram Reels, TikTok or YouTube Shorts.",
+      "runtime_min": [1, 3],
+      "opening": "Show the best moment or ask the question in the first 2 seconds.",
+      "subtitles": "Burned in, because many people watch without sound.",
+      "delivery": "A beginning, a turn and an end. Stay under 3 minutes: longer videos are not Shorts, and Instagram shows them to fewer new viewers. Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final"
+    },
+    "story": {
+      "name": "Story",
+      "frame": "vertical",
+      "summary": "A quick update for people who already follow you.",
+      "runtime_min": [0.25, 1],
+      "opening": "Start in the middle of the moment. No introduction.",
+      "subtitles": "Burned in, because many people watch without sound.",
+      "delivery": "Personal and simple. It can do without music.",
+      "final_command": "python scripts/build.py --full --final"
+    },
+    "short_film": {
+      "name": "Short film",
+      "summary": "One complete story on YouTube or Vimeo.",
+      "runtime_min": [8.0, 15.0],
+      "opening": "Show the place and the question of the film in the first 30 seconds.",
+      "subtitles": "Separate subtitle tracks, not burned in.",
+      "delivery": "Chapters and music credits in the YouTube description. Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final --no-burn-subs"
+    },
+    "full_film": {
+      "name": "Full-length web film",
+      "summary": "The whole story on YouTube, for viewers who choose to watch it.",
+      "runtime_min": [15.0, 30.0],
+      "opening": "A short taste of the best moments, then the title, all in the first minute.",
+      "subtitles": "Separate subtitle tracks, not burned in.",
+      "delivery": "Chapters and music credits in the YouTube description. Use music that you may publish.",
+      "final_command": "python scripts/build.py --full --final --no-burn-subs"
+    },
+    "home_screening": {
+      "name": "Home screening",
+      "summary": "For the people who were there, and their family and friends.",
+      "runtime_min": [20.0, 45.0],
+      "opening": "It can be slow. The viewers know the people.",
+      "subtitles": "Burned in, so that they show on every television.",
+      "delivery": "Show everybody who was there. Keep the inside jokes. Not for publishing if the music is not cleared.",
+      "final_command": "python scripts/build.py --full --final"
+    }
+  }
+}

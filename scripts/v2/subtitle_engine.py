@@ -6,11 +6,14 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from . import paths
 from .models import CompiledPlan, CompiledSegment, ProjectedCue, SourceSubtitleCue
 
 MIN_CUE_DUR_S = 0.25
 MIN_GAP_S = 0.04
 WRAP_WIDTH = 44
+# A vertical picture is narrower and its text larger: more, shorter lines.
+VERTICAL_WRAP_WIDTH = 24
 MAX_FADE_MS = 80
 FADE_RATIO = 0.25
 
@@ -27,6 +30,14 @@ Style: FiCap,Inter,54,&H00FFFFFF,&H00FFFFFF,&H000D1117,&H90000000,-1,0,0,0,100,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"""
+
+# The bottom margin keeps text above the caption and buttons that the apps draw there.
+VERTICAL_ASS_HEADER = (
+    ASS_HEADER.replace("PlayResX: 1920", "PlayResX: 1080")
+    .replace("PlayResY: 1080", "PlayResY: 1920")
+    .replace("Inter,54,", "Inter,72,")
+    .replace(",2,140,140,46,1", ",2,120,120,680,1")
+)
 
 
 def fmt_srt(sec: float) -> str:
@@ -54,13 +65,13 @@ def fmt_mmss(sec: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def wrap_lines(text: str, width: int = WRAP_WIDTH) -> str:
-    """Wrap text into at most 2 balanced lines at the given character width."""
+def wrap_lines(text: str, width: int = WRAP_WIDTH, *, two_lines: bool = True) -> str:
+    """Wrap text at the given character width, by default into at most 2 balanced lines."""
     clean = text.strip()
     if not clean:
         return ""
     lines = textwrap.wrap(clean, width=width)
-    if len(lines) > 2:
+    if two_lines and len(lines) > 2:
         words = clean.split()
         best_i = len(words) // 2
         best_diff = 9999
@@ -226,11 +237,15 @@ def write_segment_ass(cues: list[ProjectedCue], out_path: Path) -> Path:
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    ass_lines = [ASS_HEADER]
+    ass_lines = [VERTICAL_ASS_HEADER if paths.VERTICAL else ASS_HEADER]
     for cue in cues:
         cue_dur_ms = max(0, int(round((cue.local_end - cue.local_start) * 1000)))
         fade_ms = min(MAX_FADE_MS, int(cue_dur_ms * FADE_RATIO))
-        fi_wrapped = wrap_lines(cue.fi, WRAP_WIDTH)
+        fi_wrapped = (
+            wrap_lines(cue.fi, VERTICAL_WRAP_WIDTH, two_lines=False)
+            if paths.VERTICAL
+            else wrap_lines(cue.fi, WRAP_WIDTH)
+        )
         fi_ass = fi_wrapped.replace("\n", "\\N")
         ass_lines.append(
             f"Dialogue: 0,{fmt_ass(cue.local_start)},{fmt_ass(cue.local_end)},"

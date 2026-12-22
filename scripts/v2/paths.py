@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+from fractions import Fraction
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
@@ -115,30 +117,61 @@ def _discover_gyroflow_bin() -> Path:
     return local_bin
 
 
+def _discover_deep_filter_bin() -> Path:
+    env_bin = os.environ.get("DEEP_FILTER_BIN", "").strip()
+    if env_bin:
+        return Path(env_bin).expanduser()
+    local_bin = PROJECT_DIR / "tools" / "deepfilternet" / "deep-filter"
+    if local_bin.is_file():
+        return local_bin
+    shared_bin = ROOT / "tools" / "deepfilternet" / "deep-filter"
+    if shared_bin.is_file():
+        return shared_bin
+    which_df = shutil.which("deep-filter")
+    if which_df:
+        return Path(which_df)
+    return local_bin
+
+
 ASSETS_DIR = PROJECT_DIR / "assets"
 MUSIC_DIR = ASSETS_DIR / "music"
-MODELS_DIR = ASSETS_DIR / "models"
 GRAPHICS_DIR = ASSETS_DIR / "graphics"
-RNNOISE_MODEL = MODELS_DIR / "sh.rnnn"
 
 LIBRARY_DIR = PROJECT_DIR / "library"
 TECHNICAL_JSON = LIBRARY_DIR / "technical.json"
 EDITORIAL_JSON = LIBRARY_DIR / "editorial.json"
 SUBTITLES_SOURCE_JSON = LIBRARY_DIR / "subtitles_source.json"
+SELECTS_JSON = LIBRARY_DIR / "selects.json"
 
 DAYS_DIR = PROJECT_DIR / "days"
 FILM_JSON = PROJECT_DIR / "film.json"
+STYLES_JSON = PROJECT_DIR / "styles.json"
+
+
+def _delivery_vertical() -> bool:
+    """Tell whether film.json delivery.width/height describe a vertical picture."""
+    try:
+        data = json.loads(FILM_JSON.read_text(encoding="utf-8"))
+        return int(data["delivery"]["height"]) > int(data["delivery"]["width"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+# Picture orientation: False renders 16:9, True renders 9:16.
+VERTICAL = _delivery_vertical()
 
 CACHE_DIR = PROJECT_DIR / "cache"
 VETTING_DIR = CACHE_DIR / "vetting"
 VETTING_STRIPS_DIR = VETTING_DIR / "strips"
+CLIP_PREVIEWS_DIR = CACHE_DIR / "clip_previews"
 VIDEO_720P_DIR = CACHE_DIR / "video_720p"
 VIDEO_1080P_DIR = CACHE_DIR / "video_1080p"
 AUDIO_CLIPS_DIR = CACHE_DIR / "audio_clips"
 AUDIO_STEMS_DIR = CACHE_DIR / "audio_stems"
 SEGMENTS_720P_DIR = CACHE_DIR / "segments_720p"
 SEGMENTS_1080P_DIR = CACHE_DIR / "segments_1080p"
-TITLES_CACHE_DIR = CACHE_DIR / "titles"
+# Titles of the two orientations are kept apart, so that neither is used for the other.
+TITLES_CACHE_DIR = CACHE_DIR / ("titles_vertical" if VERTICAL else "titles")
 PLANS_CACHE_DIR = CACHE_DIR / "plans"
 GYROFLOW_CACHE_DIR = CACHE_DIR / "gyroflow"
 
@@ -148,8 +181,67 @@ REVIEW_DAYS_DIR = REVIEW_DIR / "days"
 OUT_DIR = PROJECT_DIR / "out"
 OUT_PREVIEWS_DIR = OUT_DIR / "previews"
 
-FPS_STR = "30000/1001"
-FPS_VAL = 30000.0 / 1001.0
+DEFAULT_FPS = "30000/1001"
+_NTSC_DECIMALS = {
+    "23.976": "24000/1001",
+    "23.98": "24000/1001",
+    "29.97": "30000/1001",
+    "59.94": "60000/1001",
+}
+
+
+def parse_fps(raw: str | int | float) -> Fraction:
+    """Parse a frame rate such as "25", 25, "30000/1001" or "29.97" (read as 30000/1001)."""
+    text = str(raw).strip()
+    try:
+        fps = Fraction(_NTSC_DECIMALS.get(text, text))
+    except (ValueError, ZeroDivisionError):
+        fps = Fraction(0)
+    if not 1 <= fps <= 120:
+        raise ValueError(
+            f'invalid frame rate {raw!r}; use a value such as "25", "30" or "30000/1001"'
+        )
+    return fps
+
+
+def _delivery_fps() -> Fraction:
+    """Read delivery.fps from film.json, or fall back to DEFAULT_FPS.
+
+    A missing or invalid file falls back silently: models.load_film() reports the problem.
+    """
+    try:
+        data = json.loads(FILM_JSON.read_text(encoding="utf-8"))
+        return parse_fps(data["delivery"]["fps"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return parse_fps(DEFAULT_FPS)
+
+
+def frame_size(quality: str) -> tuple[int, int]:
+    """Return the rendered (width, height) of a quality name in the film's orientation."""
+    sizes = {"1080p": (1920, 1080), "720p": (1280, 720)}
+    if quality not in sizes:
+        raise ValueError(f"Unsupported quality {quality!r}; expected '720p' or '1080p'")
+    long_side, short_side = sizes[quality]
+    return (short_side, long_side) if VERTICAL else (long_side, short_side)
+
+
+# Delivery frame rate, set by film.json delivery.fps. Every frame-snapped duration,
+# PTS timescale and GOP length derives from these.
+_FPS = _delivery_fps()
+FPS_STR = str(_FPS)
+FPS_VAL = _FPS.numerator / _FPS.denominator
+# MP4 video track timescale and the PTS step of one frame in it:
+# 30000/1001 -> 30000 and 1001; 25 -> 25000 and 1000.
+_TS_MULT = 1000 if _FPS.numerator < 1000 else 1
+VIDEO_TIMESCALE = _FPS.numerator * _TS_MULT
+FRAME_PTS_STEP = _FPS.denominator * _TS_MULT
+# x264 GOP: keyframes at most 2 s and at least 1 s apart.
+X264_PARAMS = (
+    f"keyint={round(2 * FPS_VAL)}:min-keyint={round(FPS_VAL)}"
+    ":scenecut=40:stitchable=1:repeat-headers=1"
+)
+# 1080p above 30 fps exceeds the macroblock rate of H.264 level 4.1.
+H264_LEVEL = "4.1" if FPS_VAL <= 30 else "4.2"
 
 HF_BIN = _discover_hf_bin()
 BROWSER_BIN = _discover_browser_bin()
@@ -162,15 +254,16 @@ FONT_MED = os.environ.get(
 )
 
 GYROFLOW_BIN = _discover_gyroflow_bin()
+DEEP_FILTER_BIN = _discover_deep_filter_bin()
 GYROFLOW_LD_PATH = os.environ.get("GYROFLOW_LD_PATH", "/usr/lib64/rocm/llvm/lib")
 
 _REQUIRED_DIRS = (
     MUSIC_DIR,
-    MODELS_DIR,
     GRAPHICS_DIR,
     LIBRARY_DIR,
     DAYS_DIR,
     VETTING_STRIPS_DIR,
+    CLIP_PREVIEWS_DIR,
     VIDEO_720P_DIR,
     VIDEO_1080P_DIR,
     AUDIO_CLIPS_DIR,

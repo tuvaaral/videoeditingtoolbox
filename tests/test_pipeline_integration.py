@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,8 +27,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 import align_source_subs  # noqa: E402
 import audit_audio  # noqa: E402
 import build as build_cli  # noqa: E402
+import choose_style  # noqa: E402
 import ingest_footage  # noqa: E402
 import render_titles  # noqa: E402
+import review_clips  # noqa: E402
 import stabilize_gyroflow  # noqa: E402
 import vet_clips  # noqa: E402
 from v2 import (  # noqa: E402
@@ -33,6 +40,7 @@ from v2 import (  # noqa: E402
     models,
     paths,
     storyboard,
+    styles,
     subtitle_engine,
     titles_engine,
     validator,
@@ -436,6 +444,7 @@ class PipelineIntegrationTests(unittest.TestCase):
         library: tuple,
         *,
         probe_music: bool = False,
+        selects: dict[str, list[models.ClipSection]] | None = None,
     ) -> validator.ValidationReport:
         with (
             patch.object(paths, "ROOT", self.root),
@@ -443,7 +452,9 @@ class PipelineIntegrationTests(unittest.TestCase):
             patch.object(paths, "EDIT_V2", self.root / "project"),
             patch.object(paths, "RAW_MEDIA_ROOT", self.root / "footage"),
         ):
-            return validator.validate_project(film, units, library, probe_music=probe_music)
+            return validator.validate_project(
+                film, units, library, probe_music=probe_music, selects=selects
+            )
 
     # ------------------------------------------------------------------
     # 1. End-to-end compilation across all scopes + EDL/Audio Mix rules
@@ -676,7 +687,7 @@ class PipelineIntegrationTests(unittest.TestCase):
     # 4. Stage 3 audio filtergraph invariants
     # ------------------------------------------------------------------
 
-    def test_stage3_filtergraph_rnnoise_atrim_partial_scope_and_outro_swell(self) -> None:
+    def test_stage3_filtergraph_denoise_blend_partial_scope_and_outro_swell(self) -> None:
         full_plan = compiler.compile_plan(
             self.film, self.units, self.library, "full", save=False
         )
@@ -694,28 +705,39 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertTrue(c2_day.clipped_end)
         self.assertFalse(c2_day.outro_in_scope)
 
-        fc_day = audio_engine.build_stage3_filtergraph(
-            day_plan, rnnoise_model=self.root / "sh.rnnn"
-        )
-        fc_full = audio_engine.build_stage3_filtergraph(
-            full_plan, rnnoise_model=self.root / "sh.rnnn"
-        )
-        fc_nomus = audio_engine.build_stage3_filtergraph(
-            day_plan, no_music=True, rnnoise_model=self.root / "sh.rnnn"
-        )
+        fc_day = audio_engine.build_stage3_filtergraph(day_plan)
+        fc_full = audio_engine.build_stage3_filtergraph(full_plan)
+        fc_nomus = audio_engine.build_stage3_filtergraph(day_plan, no_music=True)
+        fc_fast = audio_engine.build_stage3_filtergraph(day_plan, fast_audio=True)
 
         for fc in (fc_day, fc_full, fc_nomus):
             chains = [c.strip() for c in fc.split(";\n") if c.strip()]
             stem_b_lines = [c for c in chains if c.endswith("[stem_b]")]
             self.assertEqual(len(stem_b_lines), 1)
-            self.assertNotIn("arnndn", stem_b_lines[0])
             self.assertTrue(stem_b_lines[0].startswith("[1:a]"))
+            self.assertNotIn("arnndn", fc)
 
+            # stem_a = dry stem (input 0) blended with its denoised copy (the last input).
             stem_a_lines = [c for c in chains if c.endswith("[stem_a]")]
             self.assertEqual(len(stem_a_lines), 1)
-            self.assertIn("atrim=start_sample=480", stem_a_lines[0])
-            self.assertIn("apad=pad_len=480", stem_a_lines[0])
-            self.assertIn("arnndn=", fc)
+            self.assertTrue(stem_a_lines[0].startswith("[a_dry][a_wet]amix=inputs=2"))
+            dry_lines = [c for c in chains if c.endswith("[a_dry]")]
+            wet_lines = [c for c in chains if c.endswith("[a_wet]")]
+            self.assertEqual((len(dry_lines), len(wet_lines)), (1, 1))
+            self.assertTrue(dry_lines[0].startswith("[0:a]"))
+            n_cues = sum(1 for c in chains if re.search(r"\[mc\d+\]$", c))
+            self.assertTrue(wet_lines[0].startswith(f"[{2 + n_cues}:a]"))
+
+        # Two music cues in scope: the blend follows the music envelope between the two mixes.
+        self.assertIn("[4:a]", fc_day)
+        self.assertIn("volume='0.4500+0.2700*(", fc_day)
+        self.assertIn("volume='1-(0.4500+0.2700*(", fc_day)
+        # No music: a constant blend, with the denoised copy as input 2.
+        self.assertIn("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.5500[a_dry]", fc_nomus)
+        self.assertIn("[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.4500[a_wet]", fc_nomus)
+        # --fast-audio: no denoised input at all.
+        self.assertNotIn("[a_wet]", fc_fast)
+        self.assertNotIn("[4:a]", fc_fast)
 
         mc0_day = next(ln for ln in fc_day.splitlines() if "[mc0]" in ln)
         mc1_day = next(ln for ln in fc_day.splitlines() if "[mc1]" in ln)
@@ -893,8 +915,6 @@ class PipelineIntegrationTests(unittest.TestCase):
         stem_b = self.root / "stem_b.flac"
         stem_a.write_bytes(b"fLaC-stub-a")
         stem_b.write_bytes(b"fLaC-stub-b")
-        rnnoise_stub = self.root / "sh.rnnn"
-        rnnoise_stub.write_bytes(b"rnnn")
         out_m4a = self.root / "out" / "silent_master.m4a"
 
         calls: list[list[str]] = []
@@ -919,7 +939,7 @@ class PipelineIntegrationTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch.object(paths, "RNNOISE_MODEL", rnnoise_stub),
+            patch.object(audio_engine, "denoise_stem_a", side_effect=lambda sa, n: sa),
             patch.object(audio_engine.subprocess, "run", side_effect=fake_run),
         ):
             res_path, meta = audio_engine.build_scope_audio_master(
@@ -936,6 +956,23 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(meta["mode"], "silent")
         self.assertEqual(meta["input_i"], "-inf")
         self.assertEqual(len(calls), 3)
+
+    def test_denoise_stem_a_cache_name_and_missing_binary(self) -> None:
+        stem_a = self.root / "seg_x_0123456789_a.flac"
+        stem_a.write_bytes(b"fLaC" + b"\0" * 2000)
+        wet = stem_a.with_name("seg_x_0123456789_a_dfn3.flac")
+
+        with patch.object(paths, "DEEP_FILTER_BIN", self.root / "no-such-deep-filter"):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                audio_engine.denoise_stem_a(stem_a, 48000)
+            self.assertIn("--fast-audio", str(ctx.exception))
+
+            # A cached denoised stem is returned without running anything.
+            wet.write_bytes(b"fLaC" + b"\0" * 2000)
+            with patch.object(
+                audio_engine.subprocess, "run", side_effect=AssertionError("must not run")
+            ):
+                self.assertEqual(audio_engine.denoise_stem_a(stem_a, 48000), wet)
 
     # ------------------------------------------------------------------
     # 7. models.py round-trip & align_source_subs verified preservation
@@ -1227,6 +1264,513 @@ class PipelineIntegrationTests(unittest.TestCase):
             plan, wav, sr=sr, jump_db=9.0, loud_broll_db=-18.0
         )
         self.assertTrue(len(ac_findings["cut_rms_jumps"]) >= 1)
+
+    # ------------------------------------------------------------------
+    # Delivery frame rate
+    # ------------------------------------------------------------------
+    def test_delivery_fps_parsing_and_derived_constants(self) -> None:
+        for raw, expected in (
+            ("25", "25"),
+            (25, "25"),
+            (25.0, "25"),
+            ("30000/1001", "30000/1001"),
+            ("29.97", "30000/1001"),
+            (23.976, "24000/1001"),
+        ):
+            self.assertEqual(str(paths.parse_fps(raw)), expected)
+        for bad in ("", "abc", "0", "25/0", "-25", "1000"):
+            with self.assertRaises(ValueError):
+                paths.parse_fps(bad)
+        with self.assertRaisesRegex(ValueError, "delivery.fps"):
+            models._delivery_from_dict(
+                {"width": 1920, "height": 1080, "fps": "abc", "target_lufs": -14, "max_tp_db": -1},
+                Path("film.json"),
+                "delivery",
+            )
+
+        # The constants are computed at import, so each rate needs a fresh interpreter.
+        code = (
+            "from v2 import paths, media, video_engine as v;"
+            "print(paths.FPS_STR, v.TIMESCALE, v.FRAME_PTS_STEP, paths.H264_LEVEL,"
+            " paths.X264_PARAMS.split(':scenecut')[0])"
+        )
+        for fps, expected in (
+            (None, "30000/1001 30000 1001 4.1 keyint=60:min-keyint=30"),
+            ("25", "25 25000 1000 4.1 keyint=50:min-keyint=25"),
+            ("50", "50 50000 1000 4.2 keyint=100:min-keyint=50"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp) / "project"
+                shutil.copytree(
+                    SCRIPTS_DIR,
+                    project / "scripts",
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
+                if fps is not None:
+                    (project / "film.json").write_text(json.dumps({"delivery": {"fps": fps}}))
+                out = subprocess.run(
+                    [sys.executable, "-B", "-c", code],
+                    cwd=project / "scripts",
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+            self.assertEqual(out, expected)
+
+    def test_frame_rate_is_part_of_the_cache_keys(self) -> None:
+        plan = compiler.compile_plan(
+            self.film, self.units, self.library, "day", "day01", save=False
+        )
+        sl = plan.segments[0].video_edl[0]
+        before = media.video_slice_hash(sl, "720p")
+        with patch.object(paths, "FPS_STR", "25"):
+            self.assertNotEqual(media.video_slice_hash(sl, "720p"), before)
+
+    # ------------------------------------------------------------------
+    # Seam fixture
+    # ------------------------------------------------------------------
+    def test_seam_fixture_skips_clips_without_usable_sound(self) -> None:
+        eligible = [
+            cid
+            for cid, c in sorted(self.library[0].items(), key=lambda kv: kv[1].idx)
+            if c.src_dur >= 3.0
+        ]
+        self.assertGreaterEqual(len(eligible), 3)
+        silent = self.library[0][eligible[0]].filename
+
+        def fixture_clips(sound_ok) -> tuple[list[str], bool]:
+            with patch.object(build_cli, "_seam_sound_ok", side_effect=sound_ok):
+                _, units, checkable = build_cli._build_seam_fixture(self.library)
+            clips = [b.clip for u in units for seg in u.segments for b in seg.beats if b.clip]
+            return list(dict.fromkeys(clips)), checkable
+
+        clips, checkable = fixture_clips(lambda src: src.name != silent)
+        self.assertEqual(clips, eligible[1:3])
+        self.assertTrue(checkable)
+
+        clips, checkable = fixture_clips(lambda src: False)
+        self.assertEqual(clips, eligible[:2])
+        self.assertFalse(checkable)
+
+    # ------------------------------------------------------------------
+    # Re-ingest
+    # ------------------------------------------------------------------
+    def _ingest(self, root: Path, files: dict[str, tuple[str, str]], *extra: str) -> int:
+        """Run ingest over stub files. `files` maps rel_path to (date, tod)."""
+        raw = root / "raw"
+        shutil.rmtree(raw, ignore_errors=True)
+        for rel in files:
+            (raw / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raw / rel).write_bytes(b"stub")
+
+        def probe(path: Path) -> dict:
+            date, tod = files[path.relative_to(raw).as_posix()]
+            return {
+                "date": date,
+                "tod": tod,
+                "width": 1920,
+                "height": 1080,
+                "fps": "25/1",
+                "color_transfer": "bt709",
+                "is_hlg": False,
+                "src_dur": 10.0,
+                "has_audio": True,
+                "encoder": "",
+            }
+
+        with (
+            patch.object(ingest_footage, "probe_video_file", side_effect=probe),
+            patch.object(paths, "TECHNICAL_JSON", root / "technical.json"),
+            patch.object(paths, "EDITORIAL_JSON", root / "editorial.json"),
+            patch.object(paths, "SUBTITLES_SOURCE_JSON", root / "subtitles_source.json"),
+            patch.object(paths, "SELECTS_JSON", root / "selects.json"),
+            patch.object(paths, "ensure_dirs"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return ingest_footage.main(["--raw-dir", str(raw), *extra])
+
+    def test_reingest_keeps_clip_ids_and_their_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tech_json = root / "technical.json"
+            ed_json = root / "editorial.json"
+            subs_json = root / "subtitles_source.json"
+            b, c = {"B.mp4": ("20250102", "100000")}, {"C.mp4": ("20250103", "100000")}
+            self.assertEqual(self._ingest(root, {**b, **c}), 0)
+
+            editorial = models.load_editorial(ed_json)
+            editorial["c001"].role = "discard"
+            editorial["c002"].role = "a_roll"
+            models.save_editorial(editorial, ed_json)
+            cue = models.SourceSubtitleCue(
+                cue_id="c002_01", src_in=1.0, src_out=2.0, fi="Moi", en="Hi", status="verified"
+            )
+            models.save_subtitles_source({"c002": [cue]}, subs_json)
+
+            # An earlier file takes a new id, and every known clip keeps its own data.
+            new = {"A.mp4": ("20250101", "100000")}
+            self.assertEqual(self._ingest(root, {**new, **b, **c}), 0)
+            tech = models.load_technical(tech_json)
+            editorial = models.load_editorial(ed_json)
+            self.assertEqual(
+                {cid: (t.rel_path, t.idx) for cid, t in tech.items()},
+                {"c003": ("A.mp4", 1), "c001": ("B.mp4", 2), "c002": ("C.mp4", 3)},
+            )
+            self.assertEqual(
+                {cid: (e.role, e.day_num) for cid, e in editorial.items()},
+                {"c003": ("b_roll", 1), "c001": ("discard", 2), "c002": ("a_roll", 3)},
+            )
+            self.assertEqual(list(models.load_subtitles_source(subs_json)), ["c002"])
+
+            # A missing file keeps its entry; a moved file keeps its id.
+            moved = {"cam/C.mp4": ("20250103", "100000")}
+            self.assertEqual(self._ingest(root, {**new, **moved}), 0)
+            tech = models.load_technical(tech_json)
+            self.assertEqual(tech["c002"].rel_path, "cam/C.mp4")
+            self.assertEqual(tech["c001"].rel_path, "B.mp4")
+            self.assertEqual(models.load_editorial(ed_json)["c001"].role, "discard")
+
+            # --force resets the edits and drops missing clips, but keeps the ids.
+            self.assertEqual(self._ingest(root, {**new, **moved}, "--force"), 0)
+            tech = models.load_technical(tech_json)
+            self.assertEqual({k: t.rel_path for k, t in tech.items()}, {"c003": "A.mp4", "c002": "cam/C.mp4"})
+            self.assertEqual(models.load_editorial(ed_json)["c002"].role, "b_roll")
+
+            # Without technical.json the other two files cannot be matched to footage.
+            tech_json.unlink()
+            self.assertEqual(self._ingest(root, new), 1)
+            ed_json.unlink()
+            subs_json.unlink()
+            models.save_selects({"c002": []}, root / "selects.json")
+            self.assertEqual(self._ingest(root, new), 1)
+
+    def test_same_named_new_files_do_not_take_over_a_missing_clip(self) -> None:
+        clip = models.TechnicalClip(
+            idx=1, filename="A.mp4", rel_path="old/A.mp4", date="20250101", tod="100000",
+            cam="CAM", width=1920, height=1080, fps="25/1", color_transfer="bt709",
+            is_hlg=False, src_dur=10.0, has_speech_raw=False,
+        )  # fmt: skip
+        match = ingest_footage.match_existing_clips
+        self.assertEqual(match([("x/A.mp4", 10.0)], {"c001": clip}), {"x/A.mp4": "c001"})
+        self.assertEqual(match([("x/A.mp4", 12.0)], {"c001": clip}), {})
+        self.assertEqual(match([("x/A.mp4", 10.0), ("y/A.mp4", 10.0)], {"c001": clip}), {})
+
+    def test_ingest_prefers_quicktime_recording_date(self) -> None:
+        info = {
+            "format": {
+                "duration": "10.0",
+                "tags": {
+                    "creation_time": "2024-06-04T18:00:00.000000Z",
+                    "com.apple.quicktime.creationdate": "2024-06-01T09:30:15+0200",
+                },
+            },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "25/1",
+                    "r_frame_rate": "25/1",
+                    "duration": "10.0",
+                }
+            ],
+        }
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps(info), stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "clip.mov"
+            src.write_bytes(b"stub")
+            with patch.object(ingest_footage.subprocess, "run", return_value=done):
+                meta = ingest_footage.probe_video_file(src)
+        self.assertEqual((meta["date"], meta["tod"]), ("20240601", "093015"))
+
+    # ------------------------------------------------------------------
+    # Clip review: the sections marked by the user
+    # ------------------------------------------------------------------
+    def test_validator_warns_outside_marked_sections(self) -> None:
+        film, units, library = self.film, self.units, self.library
+        ctx, beat = next(
+            (f"/{seg.id}/{b.id}:", b)
+            for u in units
+            for seg in u.segments
+            for b in seg.beats
+            if b.type == "b_roll" and b.clip
+        )
+        cid, start, end = beat.clip, beat.in_s, beat.out_s
+        middle = (start + end) / 2
+
+        def warnings(*sections: tuple[float, float]) -> list[str]:
+            selects = {cid: [models.ClipSection(a, b) for a, b in sections]}
+            report = self._validate_in_tmp(film, units, library, selects=selects)
+            self.assertTrue(report.ok)
+            return [w for w in report.warnings if "the user marked" in w and ctx in w]
+
+        self.assertEqual(warnings((start, end)), [])
+        # Sections that touch count as one, whatever their order.
+        self.assertEqual(warnings((middle, end), (start, middle)), [])
+        self.assertIn("goes outside", warnings((start, middle))[0])
+        self.assertIn("goes outside", warnings((middle, end))[0])
+        self.assertIn("nothing to use", warnings()[0])
+        report = self._validate_in_tmp(film, units, library, selects={})
+        self.assertFalse([w for w in report.warnings if "the user marked" in w])
+
+    def _choose(self, film_path: Path, *argv: str, answers: tuple = ()) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(paths, "FILM_JSON", film_path),
+            patch("builtins.input", side_effect=list(answers) or EOFError),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            return choose_style.main(list(argv)), out.getvalue(), err.getvalue()
+
+    def test_choose_style_changes_only_the_choice_in_film_json(self) -> None:
+        film_path = self.root / "choice" / "film.json"
+        film_path.parent.mkdir()
+        example = json.loads((SCRIPTS_DIR.parent / "film.json.example").read_text(encoding="utf-8"))
+        example["my_own_key"] = "kept"
+        film_path.write_text(json.dumps(example), encoding="utf-8")
+
+        def saved() -> dict:
+            return json.loads(film_path.read_text(encoding="utf-8"))
+
+        code, out, _ = self._choose(film_path, "--style", "action", "--target", "highlight")
+        self.assertEqual(code, 0)
+        self.assertIn("STYLE: Action cut", out)
+        want = {**example, "style": "action", "target": "highlight", "target_runtime_min": [2.0, 5.0]}
+        self.assertEqual(saved(), want)
+        film = models.load_film(film_path)
+        self.assertEqual((film.style, film.target), ("action", "highlight"))
+        self.assertEqual(models.FilmManifest.from_dict(film.to_dict()), film)
+
+        # A new style alone, or the same target again, keeps a length set by hand.
+        film_path.write_text(json.dumps({**want, "target_runtime_min": [3.0, 4.0]}), encoding="utf-8")
+        self.assertEqual(self._choose(film_path, "--style", "portrait")[0], 0)
+        self.assertEqual(saved()["target_runtime_min"], [3.0, 4.0])
+        code, _, _ = self._choose(film_path, answers=("99", "behind_the_scenes", ""))
+        self.assertEqual(code, 0)
+        self.assertEqual(saved()["style"], "behind_the_scenes")
+        self.assertEqual(saved()["target_runtime_min"], [3.0, 4.0])
+
+        # A wrong id and an interrupted question change nothing.
+        before = film_path.read_bytes()
+        code, _, err = self._choose(film_path, "--style", "nope")
+        self.assertEqual(code, 1)
+        self.assertIn("trip_doc", err)
+        self.assertEqual(self._choose(film_path, answers=("1", EOFError))[0], 1)
+        self.assertEqual(film_path.read_bytes(), before)
+        code, _, err = self._choose(film_path.with_name("none.json"), "--style", "action")
+        self.assertEqual(code, 1)
+        self.assertIn("none.json", err)
+
+    def test_vertical_target_sets_the_delivery_size(self) -> None:
+        film_path = self.root / "shape" / "film.json"
+        film_path.parent.mkdir()
+        example = json.loads((SCRIPTS_DIR.parent / "film.json.example").read_text(encoding="utf-8"))
+        film_path.write_text(json.dumps(example), encoding="utf-8")
+
+        def delivery() -> dict:
+            return json.loads(film_path.read_text(encoding="utf-8"))["delivery"]
+
+        with patch.object(paths, "FILM_JSON", film_path):
+            self.assertFalse(paths._delivery_vertical())
+            code, out, _ = self._choose(film_path, "--target", "reel")
+            self.assertEqual(code, 0)
+            self.assertTrue(paths._delivery_vertical())
+        self.assertIn("delivery size changed from 1920x1080 to 1080x1920", out)
+        self.assertIn("Picture: vertical 9:16", out)
+        self.assertEqual(delivery(), {**example["delivery"], "width": 1080, "height": 1920})
+
+        # A landscape target sets it back; a size that already has the right shape stays.
+        self.assertIn("1080x1920 to 1920x1080", self._choose(film_path, "--target", "teaser")[1])
+        self.assertEqual(delivery(), example["delivery"])
+        self.assertNotIn("delivery size", self._choose(film_path, "--target", "highlight")[1])
+
+        plan = compiler.compile_plan(self.film, self.units, self.library, "full", save=False)
+        lines = styles.check_plan(plan, replace(self.film, target="reel"), styles.load_styles())
+        self.assertTrue(any("is vertical, but film.json delivery is 1920x1080" in ln for ln in lines))
+
+    def test_focus_x_round_trip_precedence_and_limits(self) -> None:
+        unit_path = self.root / "unit.json"
+
+        def load(raw: list[dict]) -> list[models.UnitTimeline]:
+            loaded = []
+            for u in raw:
+                unit_path.write_text(json.dumps(u), encoding="utf-8")
+                loaded.append(models.load_unit(unit_path))
+            return loaded
+
+        def dump(parsed: list[models.UnitTimeline]) -> list[dict]:
+            return [json.loads(models.save_unit(u, unit_path).read_text(encoding="utf-8")) for u in parsed]
+
+        units = dump(self.units)
+        beat = next(
+            b for u in units for s in u["segments"] for b in s["beats"] if b["id"] == "b2"
+        )
+        cutaway = beat["cutaways"][0]
+        beat["focus_x"] = 0.2
+        loaded = load(units)
+        self.assertEqual(dump(loaded), units)
+        editorial = dict(self.library[1])
+        editorial[cutaway["clip"]] = replace(editorial[cutaway["clip"]], focus_x=0.8)
+        library = (self.library[0], editorial, self.library[2])
+
+        plan = compiler.compile_plan(self.film, loaded, library, "full", save=False)
+        slices = [sl for seg in plan.segments for sl in seg.video_edl]
+        # The shot's own value, then the clip's value, then the centre.
+        self.assertEqual(
+            {sl.focus_x for sl in slices if sl.beat_id == beat["id"] and sl.clip_id == beat["clip"]}, {0.2}
+        )
+        self.assertIn(0.8, {sl.focus_x for sl in slices if sl.clip_id == cutaway["clip"]})
+        self.assertIn(0.5, {sl.focus_x for sl in slices})
+        plan_path = models.save_compiled_plan(plan, self.root / "plan.json")
+        self.assertEqual(models.load_compiled_plan(plan_path), plan)
+
+        self.assertFalse([e for e in self._validate_in_tmp(self.film, loaded, library).errors if "focus_x" in e])
+        beat["focus_x"], cutaway["focus_x"] = 1.5, -0.1
+        editorial[cutaway["clip"]] = replace(editorial[cutaway["clip"]], focus_x=2.0)
+        bad = load(units)
+        report = self._validate_in_tmp(self.film, bad, library)
+        self.assertEqual(len([e for e in report.errors if "focus_x must be between" in e]), 3)
+        square = replace(self.film, delivery=replace(self.film.delivery, width=1080, height=1080))
+        report = self._validate_in_tmp(square, self.units, self.library)
+        self.assertTrue(any("renders as 1920x1080" in w for w in report.warnings))
+
+    def test_vertical_sizes_names_titles_and_subtitles(self) -> None:
+        plan = compiler.compile_plan(self.film, self.units, self.library, "full", save=False)
+        sl = next(s for seg in plan.segments for s in seg.video_edl if s.clip_id)
+        moved = replace(sl, focus_x=0.9)
+        self.assertEqual(media.video_slice_hash(sl, "720p"), media.video_slice_hash(moved, "720p"))
+        landscape = media.video_slice_hash(sl, "720p")
+        self.assertEqual(paths.frame_size("1080p"), (1920, 1080))
+        long_line = "This subtitle is much too long for one line of a vertical picture"
+        cue = models.ProjectedCue("q1", "b1", "c001", 0.0, 4.0, 0.0, 4.0, fi=long_line, en="")
+
+        with patch.object(paths, "VERTICAL", True):
+            self.assertEqual(paths.frame_size("1080p"), (1080, 1920))
+            self.assertEqual(paths.frame_size("720p"), (720, 1280))
+            self.assertNotEqual(media.video_slice_hash(sl, "720p"), landscape)
+            self.assertNotEqual(media.video_slice_hash(sl, "720p"), media.video_slice_hash(moved, "720p"))
+            names = build_cli._scope_output_paths("final", plan, film=self.film, burn_subs=True)
+            self.assertEqual(names["mp4"].name, "northern_trail_vertical_1080p.mp4")
+            self.assertEqual(names["fi_srt"].name, "northern_trail_vertical_fi.srt")
+            ass = subtitle_engine.write_segment_ass([cue], self.root / "v.ass").read_text(encoding="utf-8")
+            self.assertIn("PlayResY: 1920", ass)
+            text = [ln for ln in ass.splitlines() if ln.startswith("Dialogue:")][0].split(",,")[-1]
+            text = re.sub(r"\{[^}]*\}", "", text)
+            rows = text.split("\\N")
+            self.assertTrue(all(len(r) <= subtitle_engine.VERTICAL_WRAP_WIDTH for r in rows), rows)
+            self.assertEqual(" ".join(rows), long_line)
+            for job in titles_engine.collect_title_jobs(self.units):
+                self.assertIn("compositions/vertical/", job["comp"])
+                comp = SCRIPTS_DIR.parent / "assets" / "graphics" / job["comp"]
+                self.assertIn('data-height="1920"', comp.read_text(encoding="utf-8"))
+
+    def test_style_pace_check(self) -> None:
+        book = styles.load_styles()
+        for style in book.styles.values():
+            self.assertTrue(set(style.suits) <= set(book.targets), style.id)
+            self.assertEqual(set(style.texts), set(styles.STYLE_TEXTS), style.id)
+
+        plan = compiler.compile_plan(self.film, self.units, self.library, "full", save=False)
+        sl = models.VideoSlice(slice_id="a", beat_id="a", kind="b_roll", clip_id="c1", src_out=2.0, dur_s=2.0)
+        edl = [
+            sl,
+            replace(sl, src_in=2.0, src_out=5.0, dur_s=3.0),  # same shot, runs on
+            replace(sl, src_in=9.0, src_out=12.0, dur_s=3.0),  # jump in the same clip
+            replace(sl, clip_id="c2", src_in=0.0, src_out=1.0, dur_s=1.0),
+            replace(sl, kind="outro_card", clip_id=None, dur_s=20.0),
+        ]
+        plan = replace(plan, segments=[replace(plan.segments[0], video_edl=edl)])
+        self.assertEqual(styles.shot_lengths(plan), [5.0, 3.0, 1.0])
+
+        def check(style: str | None, target: str | None = None) -> list[str]:
+            return styles.check_plan(plan, replace(self.film, style=style, target=target), book)
+
+        self.assertIn("fits 'Action cut'", check("action")[0])
+        self.assertIn("[WARN]  Pace: 3 shots, median length 3.0s; faster", check("cinematic")[0])
+        self.assertEqual(check(None), [])
+        self.assertIn("'gone' is not in styles.json", check(None, "gone")[0])
+
+    def test_review_sections_and_byte_ranges(self) -> None:
+        parsed = review_clips.parse_sections(
+            [{"in": 8, "out": 99, "note": " end "}, {"in": -1, "out": 2.00049}], 10.0
+        )
+        self.assertEqual(
+            [(s.in_s, s.out_s, s.note) for s in parsed], [(0.0, 2.0, ""), (8.0, 10.0, "end")]
+        )
+        for bad in (
+            {}, ["x"], [{"in": 1}], [{"in": 3, "out": 2}], [{"in": 11, "out": 12}],
+            [{"in": True, "out": 2}], [{"in": float("nan"), "out": 2}], [{"in": 1, "out": 2, "note": 5}],
+        ):  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                review_clips.parse_sections(bad, 10.0)
+
+        self.assertIsNone(review_clips.parse_range(None, 100))
+        self.assertEqual(review_clips.parse_range("bytes=0-", 100), (0, 99))
+        self.assertEqual(review_clips.parse_range("bytes=10-500", 100), (10, 99))
+        self.assertEqual(review_clips.parse_range("bytes=-5", 100), (95, 99))
+        with self.assertRaises(ValueError):
+            review_clips.parse_range("bytes=100-", 100)
+
+        self.assertEqual(review_clips.frame_rate("25/1"), 25.0)
+        self.assertEqual(review_clips.frame_rate("240/1"), 240.0)
+        self.assertEqual(review_clips.frame_rate("0/0"), 25.0)
+
+    def test_review_server_saves_marks_of_one_clip(self) -> None:
+        selects_json = self.root / "selects.json"
+        with patch.object(paths, "SELECTS_JSON", selects_json):
+            self.assertEqual(models.load_selects(), {})
+            models.save_selects({"c002": [models.ClipSection(1.0, 2.0, "keep")]})
+            app = review_clips.ReviewApp(["c001", "c002"], self.library)
+            server = review_clips.ReviewServer(0, app)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def call(method: str, path: str, body: str = "", **headers: str) -> tuple[int, dict]:
+                conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+                try:
+                    conn.request(method, path, body or None, headers)
+                    res = conn.getresponse()
+                    return res.status, json.loads(res.read())
+                finally:
+                    conn.close()
+
+            def put(cid: str, sections: object) -> tuple[int, dict]:
+                body = json.dumps({"sections": sections})
+                return call("PUT", f"/api/sections/{cid}", body, **{"Content-Type": "application/json"})
+
+            try:
+                status, data = call("GET", "/api/clips")
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    [(c["id"], c["sections"]) for c in data["clips"]],
+                    [("c001", None), ("c002", [{"in": 1.0, "out": 2.0, "note": "keep"}])],
+                )
+
+                self.assertEqual(put("c001", [{"in": 3, "out": 4.5, "note": "ä"}])[0], 200)
+                saved = models.load_selects()
+                self.assertEqual(saved["c001"], [models.ClipSection(3.0, 4.5, "ä")])
+                self.assertEqual(saved["c002"], [models.ClipSection(1.0, 2.0, "keep")])
+
+                # An empty list means reviewed; null means not reviewed.
+                self.assertEqual(put("c001", []), (200, {"sections": []}))
+                self.assertEqual(models.load_selects()["c001"], [])
+                self.assertEqual(put("c001", None), (200, {"sections": None}))
+                before = selects_json.read_bytes()
+                self.assertEqual(list(models.load_selects()), ["c002"])
+
+                self.assertEqual(put("c001", [{"in": 5, "out": 2}])[0], 400)
+                self.assertEqual(put("c004", [])[0], 404)  # Known clip, outside this review.
+                self.assertEqual(call("GET", "/media/..%2Fselects.json")[0], 404)
+                self.assertEqual(call("GET", "/api/clips", Host="example.com")[0], 403)
+                text = {"Content-Type": "text/plain"}
+                self.assertEqual(call("PUT", "/api/sections/c002", '{"sections": null}', **text)[0], 415)
+                self.assertEqual(selects_json.read_bytes(), before)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
 
 if __name__ == "__main__":

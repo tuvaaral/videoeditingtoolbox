@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from v2 import (  # noqa: E402
     models,
     paths,
     storyboard,
+    styles,
     subtitle_engine,
     titles_engine,  # noqa: F401
     validator,
@@ -46,6 +48,11 @@ def _load_project() -> tuple[
     ],
 ]:
     film = models.load_film()
+    if str(paths.parse_fps(film.delivery.fps)) != paths.FPS_STR:
+        raise ValueError(
+            f"film.json delivery.fps is {film.delivery.fps!r}, but the pipeline loaded with "
+            f"{paths.FPS_STR!r}; run the command again"
+        )
     paths.RAW_MEDIA_ROOT = paths.resolve_raw_media_root(film.raw_media_root)
     units = models.load_all_units(film)
     library = models.load_library()
@@ -54,6 +61,14 @@ def _load_project() -> tuple[
 
 def _print_validation_report(report: validator.ValidationReport) -> None:
     print(validator._format_report(report))
+
+
+def _print_style_check(plan: models.CompiledPlan, film: models.FilmManifest) -> None:
+    """Compare the full film with the style and target chosen in film.json, if any."""
+    if not film.style and not film.target:
+        return
+    for line in styles.check_plan(plan, film, styles.load_styles()):
+        print(line)
 
 
 def _resolve_scope(args: argparse.Namespace) -> tuple[str, str | None]:
@@ -190,16 +205,18 @@ def _scope_output_paths(
     burn_subs: bool = True,
 ) -> dict[str, Path]:
     suffix = "" if burn_subs else "_nosubs"
+    # A vertical version of the same edit must not overwrite the 16:9 files.
+    shape = "_vertical" if paths.VERTICAL else ""
     lang = models.sanitize_slug(film.language, "fi") if film is not None else "fi"
     if lang == "en":
         # The English translation track already owns *_en.srt.
         lang = "primary"
     if mode == "preview":
         return {
-            "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_720p{suffix}.mp4",
-            "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_en.srt",
-            "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_{lang}.srt",
-            "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_preview_audio.m4a",
+            "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_720p{suffix}.mp4",
+            "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_en.srt",
+            "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_{lang}.srt",
+            "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}{shape}_preview_audio.m4a",
         }
     if plan.scope_kind == "full":
         slug = (
@@ -208,17 +225,41 @@ def _scope_output_paths(
             else models.sanitize_slug(plan.project)
         )
         return {
-            "mp4": paths.OUT_DIR / f"{slug}_1080p{suffix}.mp4",
-            "en_srt": paths.OUT_DIR / f"{slug}_en.srt",
-            "fi_srt": paths.OUT_DIR / f"{slug}_{lang}.srt",
-            "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_final_audio.m4a",
+            "mp4": paths.OUT_DIR / f"{slug}{shape}_1080p{suffix}.mp4",
+            "en_srt": paths.OUT_DIR / f"{slug}{shape}_en.srt",
+            "fi_srt": paths.OUT_DIR / f"{slug}{shape}_{lang}.srt",
+            "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}{shape}_final_audio.m4a",
         }
     return {
-        "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_1080p{suffix}.mp4",
-        "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_en.srt",
-        "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}_{lang}.srt",
-        "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}_final_audio.m4a",
+        "mp4": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_1080p{suffix}.mp4",
+        "en_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_en.srt",
+        "fi_srt": paths.OUT_PREVIEWS_DIR / f"{plan.scope_slug}{shape}_{lang}.srt",
+        "audio_m4a": paths.PLANS_CACHE_DIR / f"{plan.scope_slug}{shape}_final_audio.m4a",
     }
+
+
+SEAM_MAX_PROBED_CLIPS = 40
+SEAM_MIN_LUFS = -45.0
+SEAM_MAX_CREST_DB = 20.0
+
+
+def _seam_sound_ok(src: Path) -> bool:
+    """Tell whether the part of a clip used by the seam fixture can reach delivery loudness."""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-v", "info", "-ss", "0.2", "-t", "2.0", "-i", str(src),
+            "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+    )  # fmt: skip
+    summary = proc.stderr[proc.stderr.rfind("Summary:") :]
+    loudness = re.search(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS", summary)
+    peak = re.search(r"\bPeak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", summary)
+    if proc.returncode != 0 or not loudness or not peak:
+        return False
+    lufs = float(loudness.group(1))
+    return lufs >= SEAM_MIN_LUFS and float(peak.group(1)) - lufs <= SEAM_MAX_CREST_DB
 
 
 def _build_seam_fixture(
@@ -228,8 +269,14 @@ def _build_seam_fixture(
         dict[str, list[models.SourceSubtitleCue]],
     ],
     raw_media_root: str | None = None,
-) -> tuple[models.FilmManifest, list[models.UnitTimeline]]:
-    """Build a short 2-segment seam verification timeline from the first available clips."""
+) -> tuple[models.FilmManifest, list[models.UnitTimeline], bool]:
+    """Build a short 2-segment seam verification timeline from the first usable clips.
+
+    Prefers clips whose sound can be mastered to the delivery loudness: a nearly silent
+    clip, or one with a single loud transient, misses the target however correct the
+    pipeline is. The third return value is False when no such pair was found, in which
+    case the loudness target says nothing about the seam.
+    """
     technical, editorial, _ = library
     eligible = [
         (cid, technical[cid])
@@ -241,8 +288,19 @@ def _build_seam_fixture(
             "Cannot build --verify-seam fixture: need at least one clip >= 3.0s in library/technical.json"
         )
 
-    c1_id, c1 = eligible[0]
-    c2_id, c2 = eligible[1] if len(eligible) >= 2 else eligible[0]
+    n_wanted = min(2, len(eligible))
+    chosen = []
+    for item in eligible[:SEAM_MAX_PROBED_CLIPS]:
+        if _seam_sound_ok(paths.resolve_media_path(item[1].rel_path)):
+            chosen.append(item)
+            if len(chosen) == n_wanted:
+                break
+    loudness_checkable = len(chosen) == n_wanted
+    if not loudness_checkable:
+        chosen += [item for item in eligible if item not in chosen][: n_wanted - len(chosen)]
+
+    c1_id, c1 = chosen[0]
+    c2_id, c2 = chosen[-1]
 
     seg1_beats: list[models.Beat] = [
         models.Beat(
@@ -326,12 +384,14 @@ def _build_seam_fixture(
         units=["seam_verify"],
         music_cues=[],
     )
-    return film, units
+    return film, units, loudness_checkable
 
 
 def _run_validate() -> int:
     film, units, library = _load_project()
-    report = validator.validate_project(film, units, library)
+    report = validator.validate_project(
+        film, units, library, selects=models.load_selects()
+    )
     _print_validation_report(report)
     if report.ok:
         plan = compiler.compile_plan(film, units, library, "full", save=False)
@@ -340,13 +400,16 @@ def _run_validate() -> int:
             f"({plan.total_dur_s / 60.0:.2f} min, {plan.total_dur_s:.2f}s, "
             f"{plan.total_n_frames} frames across {len(plan.segments)} segment(s))"
         )
+        _print_style_check(plan, film)
     return 0 if report.ok else 1
 
 
 def _run_storyboard() -> int:
     paths.ensure_dirs()
     film, units, library = _load_project()
-    report = validator.validate_project(film, units, library)
+    report = validator.validate_project(
+        film, units, library, selects=models.load_selects()
+    )
     _print_validation_report(report)
     if not report.ok:
         return 1
@@ -364,6 +427,7 @@ def _run_storyboard() -> int:
     )
     for p in generated:
         print(f"  - {p}")
+    _print_style_check(plan, film)
     return 0
 
 
@@ -376,9 +440,13 @@ def _run_verify_seam(no_music: bool = False, fast_audio: bool = False) -> int:
         paths.RAW_MEDIA_ROOT = paths.resolve_raw_media_root(raw_media_root)
 
     library = models.load_library()
-    film, units = _build_seam_fixture(library, raw_media_root=raw_media_root)
+    film, units, loudness_checkable = _build_seam_fixture(
+        library, raw_media_root=raw_media_root
+    )
 
-    report = validator.validate_project(film, units, library)
+    report = validator.validate_project(
+        film, units, library, selects=models.load_selects()
+    )
     _print_validation_report(report)
     if not report.ok:
         return 1
@@ -420,9 +488,15 @@ def _run_verify_seam(no_music: bool = False, fast_audio: bool = False) -> int:
         out_mp4,
         target_lufs=plan.delivery.target_lufs,
         max_tp_db=plan.delivery.max_tp_db,
-        expect_silent=bool(master_meta.get("silent", False)),
+        expect_silent=bool(master_meta.get("silent", False)) or not loudness_checkable,
     )
 
+    if not loudness_checkable:
+        print(
+            "Warning: found no two clips with enough steady sound; "
+            "loudness was measured but not checked.",
+            file=sys.stderr,
+        )
     print("Seam verification PASS:")
     print(f"  MP4:        {out_mp4}")
     print(f"  SRTs:       {en_srt}, {fi_srt}")
@@ -432,7 +506,7 @@ def _run_verify_seam(no_music: bool = False, fast_audio: bool = False) -> int:
     )
     print(
         f"  Frames/PTS: nb_frames={v_info['nb_frames']}/{v_info['expected_n_frames']}, "
-        f"pts_count={v_info['pts_count']}, pts_step_1001_ok={v_info['pts_step_ok']}"
+        f"pts_count={v_info['pts_count']}, pts_step_ok={v_info['pts_step_ok']}"
     )
     print(
         f"  Timing:     start_time={v_info['start_time']:.6f}s, "
@@ -459,7 +533,9 @@ def _run_render_mode(
 ) -> int:
     paths.ensure_dirs()
     film, units, library = _load_project()
-    report = validator.validate_project(film, units, library)
+    report = validator.validate_project(
+        film, units, library, selects=models.load_selects()
+    )
     _print_validation_report(report)
     if not report.ok:
         return 1
@@ -546,8 +622,9 @@ def _run_render_mode(
 
     yt_desc: Path | None = None
     if not is_preview and not audio_only and plan.scope_kind == "full":
+        desc_name = "youtube_description_vertical.txt" if paths.VERTICAL else "youtube_description.txt"
         yt_desc = storyboard.write_youtube_description(
-            plan, paths.OUT_DIR / "youtube_description.txt", film=film
+            plan, paths.OUT_DIR / desc_name, film=film
         )
 
     label = "Preview" if is_preview else "Final"
@@ -586,7 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--verify-seam",
         action="store_true",
-        help="Render and verify a 1080p concat seam fixture using the first available clips in library/technical.json.",
+        help="Render and verify a 1080p concat seam fixture using the first clips in library/technical.json with usable sound.",
     )
     mode_group.add_argument(
         "--storyboard",
@@ -639,7 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fast-audio",
         action="store_true",
-        help="Skip RNNoise filtering during Stage 3 audio mastering.",
+        help="Skip DeepFilterNet speech denoising during Stage 3 audio mastering.",
     )
     parser.add_argument(
         "--no-burn-subs",
