@@ -35,6 +35,7 @@ import cut_context  # noqa: E402
 import ingest_footage  # noqa: E402
 import render_titles  # noqa: E402
 import review_clips  # noqa: E402
+import split_reels  # noqa: E402
 import stabilize_gyroflow  # noqa: E402
 import vet_clips  # noqa: E402
 from v2 import (  # noqa: E402
@@ -2669,6 +2670,122 @@ class ToolboxItemTests(unittest.TestCase):
         (root / "date_overrides.json").write_text('{"schema_version": 1, "clips": {"A.mp4": {"date": "x"}}}')
         code, _ = self._ingest_dates(root, files)
         self.assertEqual(code, 1)
+
+    # -- item 9: split_reels.py --------------------------------------------------
+
+    def test_split_reels_shot_building_and_merging(self) -> None:
+        def scores(cuts: dict[int, float], n: int, fps: float = 10.0):
+            return [split_reels.FrameScore(i, i / fps, cuts.get(i, 0.3)) for i in range(n)]
+
+        # Cuts at 10 (1.0 s), 14 (1.4 s), 40 (4.0 s) and 45 (4.5 s) of a 6 s reel.
+        sc = scores({10: 20.0, 14: 9.0, 40: 30.0, 45: 7.0, 20: 6.9}, 60)
+        shots = split_reels.build_shots(sc, 6.0, threshold=7.0, min_shot_s=1.5)
+        # 1.0-1.4 joins the shot before it (making 1.4 s, still short, so it joins the next
+        # one); 4.0-4.5 is short too and joins the shot before it. 4.5-6.0 is long enough.
+        self.assertEqual([(s.start_frame, s.end_frame) for s in shots], [(0, 45), (45, 60)])
+        self.assertEqual([round(s.start_s, 1) for s in shots], [0.0, 4.5])
+        self.assertEqual([s.index for s in shots], [1, 2])
+        self.assertEqual(shots[1].end_s, 6.0)
+        self.assertEqual(shots[0].frames + shots[1].frames, 60)
+        # Without a minimum, every cut counts; a score just under the threshold does not.
+        shots = split_reels.build_shots(sc, 6.0, threshold=7.0, min_shot_s=0.0)
+        self.assertEqual([s.start_frame for s in shots], [0, 10, 14, 40, 45])
+        self.assertEqual(shots[1].score, 20.0)
+        # A short first shot joins the one after it, so the result starts at frame 0.
+        shots = split_reels.build_shots(scores({5: 20.0}, 40), 4.0, min_shot_s=1.5)
+        self.assertEqual([(s.start_frame, s.end_frame, s.score) for s in shots], [(0, 40, 0.0)])
+        self.assertEqual(split_reels.build_shots([], 1.0), [])
+
+        text = "frame:0    pts:0       pts_time:0\nlavfi.scd.score=0.000\nframe:1    pts:512     pts_time:0.04\nlavfi.scd.score=12.5\n"
+        parsed = split_reels.parse_scdet_metadata(text)
+        self.assertEqual([(f.n, f.t, f.score) for f in parsed], [(0, 0.0, 0.0), (1, 0.04, 12.5)])
+        self.assertTrue(split_reels.is_intra_only("ProRes"))
+        self.assertFalse(split_reels.is_intra_only("h264"))
+        self.assertFalse(split_reels.is_intra_only("hevc"))
+        files, manifest = split_reels.plan_targets(Path("x/reel.mov"), Path("o"), 2, copy=True)
+        self.assertEqual([f.name for f in files], ["reel_shot001.mov", "reel_shot002.mov"])
+        files, manifest = split_reels.plan_targets(Path("x/reel.mov"), Path("o"), 1, copy=False)
+        self.assertEqual((files[0].name, manifest.name), ("reel_shot001.mp4", "reel_shots.json"))
+        cmd = split_reels.cut_command(Path("in.mp4"), Path("o.mp4"), split_reels.Shot(1, 10, 20, 0.4, 0.8), {"has_audio": True}, False)
+        self.assertIn("-n", cmd)  # FFmpeg itself refuses to overwrite.
+        self.assertIn("trim=start_frame=10:end_frame=20,setpts=PTS-STARTPTS", cmd)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_split_reels_on_generated_reels_copy_and_reencode(self) -> None:
+        def make(name: str, *codec: str) -> Path:
+            out = self.root / name
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error",
+                 "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25:duration=2",
+                 "-f", "lavfi", "-i", "mandelbrot=size=160x90:rate=25",
+                 "-f", "lavfi", "-i", "color=c=red:size=160x90:rate=25:duration=0.8",
+                 "-f", "lavfi", "-i", "mandelbrot=size=160x90:rate=25:start_scale=0.01",
+                 "-f", "lavfi", "-i", "sine=frequency=330:duration=6.8",
+                 "-filter_complex",
+                 "[1:v]trim=duration=2,setpts=PTS-STARTPTS[m];[3:v]trim=duration=2,setpts=PTS-STARTPTS[n];"
+                 "[0:v][m][2:v][n]concat=n=4:v=1:a=0,format=yuv420p[v]",
+                 "-map", "[v]", "-map", "4:a", *codec, str(out)],
+                check=True,
+            )
+            return out
+
+        def frames(path: Path) -> int:
+            res = subprocess.run(
+                ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v",
+                 "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+                capture_output=True, text=True, check=True,
+            )
+            return int(res.stdout.strip())
+
+        log: list[str] = []
+        reel = make("reel.mp4", "-c:v", "libx264", "-c:a", "aac")
+        out = self.root / "shots_mp4"
+        # Dry run writes nothing.
+        self.assertEqual(split_reels.split_reel(reel, out, dry_run=True, log=log.append), 0)
+        self.assertFalse(out.exists())
+        self.assertEqual(split_reels.split_reel(reel, out, log=log.append), 0)
+        manifest = json.loads((out / "reel_shots.json").read_text())
+        self.assertEqual(manifest["method"], "reencode")
+        shots = manifest["shots"]
+        self.assertEqual([(s["start_frame"], s["frames"]) for s in shots], [(0, 50), (50, 70), (120, 50)])
+        for sh in shots:  # Frame-exact.
+            self.assertEqual(frames(out / sh["file"]), sh["frames"])
+        self.assertEqual(sum(frames(out / sh["file"]) for sh in shots), frames(reel))
+        # Never overwrites: a second run refuses, and changes nothing.
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        log.clear()
+        self.assertEqual(split_reels.split_reel(reel, out, log=log.append), 1)
+        self.assertTrue(any("Refusing to overwrite" in line for line in log))
+        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+        (out / "reel_shot002.mp4").unlink()  # One missing file: still refuses (manifest exists).
+        self.assertEqual(split_reels.split_reel(reel, out, log=log.append), 1)
+        self.assertFalse((out / "reel_shot002.mp4").exists())
+        # A smaller minimum keeps the 0.8 s shot; a higher threshold finds fewer cuts.
+        out2 = self.root / "shots_short"
+        self.assertEqual(split_reels.split_reel(reel, out2, min_shot_s=0.5, log=log.append), 0)
+        self.assertEqual(len(json.loads((out2 / "reel_shots.json").read_text())["shots"]), 4)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(split_reels.main([str(reel), "--out", str(self.root / "shots_cli"), "--threshold", "50"]), 0)
+        self.assertEqual(len(json.loads((self.root / "shots_cli" / "reel_shots.json").read_text())["shots"]), 1)
+
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+        if "prores_ks" in enc:
+            mov = make("reel.mov", "-c:v", "prores_ks", "-c:a", "pcm_s16le")
+            outm = self.root / "shots_mov"
+            self.assertEqual(split_reels.split_reel(mov, outm, log=log.append), 0)
+            man = json.loads((outm / "reel_shots.json").read_text())
+            self.assertEqual(man["method"], "copy")  # Intra-only: stream copy.
+            self.assertTrue(all(sh["file"].endswith(".mov") for sh in man["shots"]))
+            for sh in man["shots"]:
+                self.assertEqual(frames(outm / sh["file"]), sh["frames"])
+
+    def test_split_reels_usage_errors(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(split_reels.main([str(self.root / "missing.mp4")]), 2)
+            stub = self.root / "s.mp4"
+            stub.write_bytes(b"x")
+            self.assertEqual(split_reels.main([str(stub), "--threshold", "0"]), 2)
+            self.assertEqual(split_reels.main([str(stub), "--dry-run"]), 1)  # Not a video.
 
 
 if __name__ == "__main__":

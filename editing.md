@@ -93,6 +93,7 @@ project/
 ├── scripts/
 │   ├── ingest_footage.py        # Scan raw clips -> library/*.json (+ optional Whisper speech scan)
 │   ├── vet_clips.py             # Contact sheets & 1 fps tonemapped vetting strips
+│   ├── split_reels.py           # Split an edited reel into one file per shot (scdet)
 │   ├── check_overlap.py         # Flag beats that reuse footage from an earlier finished film
 │   ├── cut_context.py           # Per-beat image strips from before the in point to after the out point
 │   ├── choose_style.py          # Optional: choose the editing style and target from styles.json
@@ -347,6 +348,20 @@ python scripts/check_overlap.py --video earlier.mp4 --day day2 --json review/ove
 ```
 
 Every beat and cutaway is cut from its source clip (with its `speed` and `crop`) and fingerprinted at 5 fps as a 32×18 grey picture, rank-normalised so that grade, tonemap and brightness do not matter. The earlier film is fingerprinted once. A shot is flagged only when **at least 4 consecutive frames** match with a similarity above **0.85** at a **steady time offset** in the earlier film (`--min-frames`, `--threshold`); one similar frame, or similar frames from scattered places, are not a match. Frames without structure (black, flat colour) match nothing. The report gives the segment, beat, clip, source range and the matching time in the earlier film. Exit code `1` means at least one shot was flagged, `2` a usage error. Fingerprints are cached in `cache/fingerprints/` (keyed by file size and modification time, so a changed video is read again). Stabilised or vertical renders of the same footage are compared as the source, so a changed `focus_x` window is not taken into account.
+
+#### Splitting an edited reel into its shots
+`split_reels.py` cuts a finished reel (for example one you made elsewhere, to reuse its shots or to compare with it) into one file per shot, using FFmpeg's `scdet` scene-change filter:
+
+```bash
+python scripts/split_reels.py reel.mp4 --dry-run                 # list the shots, write nothing
+python scripts/split_reels.py reel.mp4 --out shots/ --threshold 7 --min-shot 1.5
+```
+
+- A cut is a frame whose `scdet` score is at least `--threshold` (default 7.0; lower finds more cuts, soft dissolves need a low value). Shots shorter than `--min-shot` seconds (default 1.5) merge into the shot before them; a short first shot merges into the next.
+- Files are `{stem}_shot001.ext`, ... and a manifest `{stem}_shots.json` with the frame and time range, cut score and file of every shot. The default folder is `{stem}_shots/` next to the reel.
+- **Intra-only codecs** (ProRes, MJPEG, DNxHD, FFV1, ...) are cut by stream copy, without loss. **Everything else** is cut frame-exactly by decoding and re-encoding (H.264 CRF 12, AAC 256k, `.mp4`); stream copy of H.264 or HEVC would start shots on the wrong frame. The re-encode decodes the reel once per shot, so a long reel takes a while.
+- Existing files are never overwritten: if any target file or the manifest exists, nothing is written and the exit code is 1.
+- A dissolve or fast whip pan inside a shot can look like a cut, and a hard cut between two similar frames can be missed; check the dry-run list against the reel.
 
 ### Phase 7 — Whole-Film Audio Continuity Audit
 Before final mastering, run `audit_audio.py` on the preview or final MP4 to catch subtle audio rough edges automatically:
