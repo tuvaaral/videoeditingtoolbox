@@ -93,6 +93,7 @@ project/
 ├── scripts/
 │   ├── ingest_footage.py        # Scan raw clips -> library/*.json (+ optional Whisper speech scan)
 │   ├── vet_clips.py             # Contact sheets & 1 fps tonemapped vetting strips
+│   ├── cut_context.py           # Per-beat image strips from before the in point to after the out point
 │   ├── choose_style.py          # Optional: choose the editing style and target from styles.json
 │   ├── review_clips.py          # Optional browser tool: watch clips and mark the sections to use
 │   ├── align_source_subs.py     # Word-level Whisper medium alignment into subtitles_source.json
@@ -286,6 +287,17 @@ Other `build.py` options:
 - `--no-music` leaves music cues out of the audio master.
 - `--fast-audio` skips DeepFilterNet speech denoising in the audio master for a quicker turnaround (and needs no `deep-filter` binary).
 - `--verify-seam` renders a short 1080p fixture from the first clips in `library/technical.json` with usable sound and checks the concat seam (frame count, A/V drift, loudness).
+
+#### Looking past the cut
+`cut_context.py` makes one image strip per beat (and per cutaway) with frames from 2 s before the in point to 5 s after the out point (`--before`, `--after`, `--step`). The used part has a green border; the frames before the in point are grey and the frames after the out point orange, with their distance from the cut. Use it to catch action that starts just after an out point, or a cut that lands mid-action:
+
+```bash
+python scripts/cut_context.py --segment d1_s01_intro
+python scripts/cut_context.py --day day1
+python scripts/cut_context.py --beat d1_s01_intro/b03 --after 8
+```
+
+The strips are written to `review/cut_context/`. Raw media is only read; HLG clips are tonemapped like the vetting strips.
 
 ### Phase 7 — Whole-Film Audio Continuity Audit
 Before final mastering, run `audit_audio.py` on the preview or final MP4 to catch subtle audio rough edges automatically:

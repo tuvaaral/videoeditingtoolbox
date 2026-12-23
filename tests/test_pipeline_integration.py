@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -28,6 +29,7 @@ import align_source_subs  # noqa: E402
 import audit_audio  # noqa: E402
 import build as build_cli  # noqa: E402
 import choose_style  # noqa: E402
+import cut_context  # noqa: E402
 import ingest_footage  # noqa: E402
 import render_titles  # noqa: E402
 import review_clips  # noqa: E402
@@ -1863,6 +1865,71 @@ class ToolboxItemTests(unittest.TestCase):
         self.assertFalse([w for w in report.warnings if "cuts through speech" in w])
         # Never an error.
         self.assertTrue(report.ok)
+
+    # -- item 2: view past the cut --------------------------------------
+
+    def test_cut_context_plans_frames_around_the_used_part(self) -> None:
+        picks = cut_context.plan_frames(10.0, 14.0, 30.0, before_s=1.0, after_s=2.0, step_s=0.5)
+        before = [p.t for p in picks if p.region == "before"]
+        after = [p.t for p in picks if p.region == "after"]
+        used = [p.t for p in picks if p.region == "used"]
+        self.assertEqual(before, [9.0, 9.5])
+        self.assertEqual(after, [14.5, 15.0, 15.5, 16.0])
+        self.assertTrue(10.0 <= used[0] < used[-1] <= 14.0)
+        self.assertEqual([p.region for p in picks], ["before"] * 2 + ["used"] * len(used) + ["after"] * 4)
+        # Clamped at the clip start and end; a long used part is sampled.
+        picks = cut_context.plan_frames(0.5, 29.0, 30.0, before_s=2.0, after_s=5.0)
+        self.assertFalse([p for p in picks if p.region == "before" and p.t < 0])
+        self.assertEqual([p.t for p in picks if p.region == "before"], [0.0])
+        self.assertTrue(all(p.t <= 29.9 for p in picks))
+        self.assertEqual(len([p for p in picks if p.region == "used"]), cut_context.MAX_USED_FRAMES)
+        with self.assertRaises(ValueError):
+            cut_context.plan_frames(1.0, 2.0, 5.0, step_s=0)
+
+    def test_cut_context_shots_and_strip_image(self) -> None:
+        shots = cut_context.select_shots(self.units)
+        labels = [s.label for s in shots]
+        self.assertIn("seg_d1_a__b1", labels)
+        cws = [s for s in shots if "_cw" in s.label]
+        self.assertTrue(cws)
+        only = cut_context.select_shots(self.units, beats=["seg_d1_a/b1"])
+        self.assertEqual({s.label.split("_cw")[0] for s in only}, {"seg_d1_a__b1"})
+        self.assertEqual(cut_context.select_shots(self.units, segment="nope"), [])
+
+        shot = shots[0]
+        picks = cut_context.plan_frames(shot.src_in, shot.src_out, 60.0, 1.0, 1.0, 0.5)
+        frames = [None if i == 0 else Image.new("RGB", (64, 36), (i * 5 % 255, 90, 90)) for i in range(len(picks))]
+        img = cut_context.render_strip_image(shot, picks, frames)
+        rows = -(-len(picks) // cut_context.COLS)
+        self.assertEqual(img.size[0], cut_context.COLS * cut_context.TILE_W)
+        self.assertEqual(img.size[1], cut_context.HEADER_H + rows * (cut_context.TILE_H + cut_context.LABEL_H))
+        # The used tiles carry the green border, the after tiles the orange one.
+        used_i = next(i for i, p in enumerate(picks) if p.region == "used")
+        after_i = next(i for i, p in enumerate(picks) if p.region == "after")
+
+        def border(i: int) -> tuple:
+            x = (i % cut_context.COLS) * cut_context.TILE_W + 1
+            y = cut_context.HEADER_H + (i // cut_context.COLS) * (cut_context.TILE_H + cut_context.LABEL_H) + 20
+            return img.getpixel((x, y))
+
+        self.assertEqual(border(used_i), cut_context.COLOR_USED)
+        self.assertEqual(border(after_i), cut_context.COLOR_AFTER)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_cut_context_extracts_real_frames_from_a_generated_clip(self) -> None:
+        clip = self.root / "ctx.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=8",
+             "-pix_fmt", "yuv420p", str(clip)],
+            check=True,
+        )
+        tech = replace(self.library[0]["c002"], src_dur=8.0, is_hlg=False, rel_path=str(clip))
+        shot = cut_context.Shot("seg__b1", "seg/b1", "c002", 3.0, 5.0)
+        out = cut_context.make_strip(
+            shot, tech, clip, self.root / "o" / "strip.jpg",
+            before_s=1.0, after_s=2.0, step_s=0.5, tmp_dir=self.root,
+        )
+        self.assertTrue(out.is_file() and out.stat().st_size > 1000)
 
 
 if __name__ == "__main__":
