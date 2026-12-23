@@ -128,6 +128,21 @@ Use `--dry-run` first to check camera detection and day grouping. Re-run the com
 
 The recording time comes from the file name, then the QuickTime `creationdate` tag, then `creation_time`, then the file's modification time.
 
+**Wrong camera clock.** When a camera's clock was off, move its clips with `--clock-offset PATTERN=CLOCK@TRUE` (repeatable): `CLOCK` is what the camera showed and `TRUE` what the real time was at that moment. `PATTERN` is matched against the file name and path without regard to case, as a substring (`DJI_`) or as a glob (`GX*.mp4`); the first matching rule wins. Times are `YYYY-MM-DDTHH:MM:SS` (also `YYYYMMDD_HHMMSS`, or without seconds), or only a time of day (`03:10:00@12:00:00`) when just the hours are wrong, in which case the shorter way round is used.
+
+```bash
+python scripts/ingest_footage.py --raw-dir /path/to/raw_footage \
+  --clock-offset DJI_=2025-01-01T00:03:10@2025-01-01T12:00:00 --clock-offset GX=03:10:00@12:00:00 --dry-run
+```
+
+Give the same options on every re-ingest; they are not stored. **Clips without a usable recording time** (ingest falls back to the file's modification time and warns) get their time in `library/date_overrides.json`, which ingest only reads and so keeps across re-ingests:
+
+```json
+{"schema_version": 1, "clips": {"cam_b/clip2.mp4": {"date": "20250102", "tod": "081500", "how": "user"}}}
+```
+
+Keys are `rel_path` from `technical.json`, matched without regard to case. An entry is applied after the clock offset and replaces the date and the time (`tod` is optional and then keeps the clip's own time). Moving a clip changes `idx`, `day_num` and the order, never its clip id.
+
 #### The speech scan: hallucination filter and rescans
 Whisper invents text on silence, music and wind. `--scan-speech` drops the typical false cues before they reach `library/subtitles_source.json` and prints each one with its reason (the list is also kept in `cache/speech_scan_dropped.json`):
 - stock phrases ("Thank you for watching", "Subtitles by the Amara.org community", "Kiitos kun katsoit" and similar in other languages), unless they are part of a longer real sentence;

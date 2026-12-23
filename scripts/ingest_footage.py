@@ -10,6 +10,7 @@ CPU int8 faster-whisper 'small' speech-detection pass (--scan-speech).
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import gc
 import inspect
 import json
@@ -17,8 +18,8 @@ import re
 import subprocess
 import sys
 import wave
-from dataclasses import replace
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -166,16 +167,20 @@ def probe_video_file(file_path: Path) -> dict[str, Any]:
         if x
     )
 
+    date_source = "name"
     dt_pair = _parse_datetime_from_name(file_path.name)
     if dt_pair is None:
         # QuickTime's creationdate is the recording time in local time, whereas
         # creation_time can be UTC or the time the file was imported.
+        date_source = "quicktime"
         dt_pair = _parse_iso_creation_time(fmt_tags.get("com.apple.quicktime.creationdate"))
     if dt_pair is None:
+        date_source = "creation_time"
         dt_pair = _parse_iso_creation_time(
             fmt_tags.get("creation_time") or v_tags.get("creation_time")
         )
     if dt_pair is None:
+        date_source = "mtime"  # Not a recording time: the file was copied or edited at this time.
         mtime_dt = datetime.fromtimestamp(file_path.stat().st_mtime)
         dt_pair = (mtime_dt.strftime("%Y%m%d"), mtime_dt.strftime("%H%M%S"))
 
@@ -190,7 +195,117 @@ def probe_video_file(file_path: Path) -> dict[str, Any]:
         "encoder": encoder,
         "date": dt_pair[0],
         "tod": dt_pair[1],
+        "date_source": date_source,
     }
+
+
+# ---------------------------------------------------------------------------
+# Recording time corrections: --clock-offset and library/date_overrides.json
+# ---------------------------------------------------------------------------
+
+_DATETIME_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y%m%d_%H%M%S", "%Y%m%dT%H%M%S",
+    "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y%m%d_%H%M",
+)
+_TIME_FORMATS = ("%H:%M:%S", "%H:%M", "%H%M%S")
+
+
+@dataclass(frozen=True)
+class ClockOffset:
+    pattern: str  # lower-case; a substring, or a glob when it contains * ? [
+    delta: timedelta  # TRUE minus CLOCK: added to the recording time of matching clips
+    raw: str = ""
+
+    def matches(self, rel_path: str, filename: str) -> bool:
+        rel, name = rel_path.lower(), filename.lower()
+        if any(ch in self.pattern for ch in "*?["):
+            return fnmatch.fnmatchcase(rel, self.pattern) or fnmatch.fnmatchcase(name, self.pattern)
+        return self.pattern in f"{rel} {name}"
+
+
+def _parse_clock(text: str) -> tuple[datetime | None, datetime | None]:
+    """(full datetime, None) or (None, time of day on 1900-01-01)."""
+    text = text.strip()
+    for fmt in _DATETIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt), None
+        except ValueError:
+            pass
+    for fmt in _TIME_FORMATS:
+        try:
+            return None, datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise ValueError(f"cannot read the time {text!r}")
+
+
+def parse_clock_offsets(raw_rules: Sequence[str] | None) -> list[ClockOffset]:
+    """Parse repeatable PATTERN=CLOCK@TRUE rules.
+
+    CLOCK is what the camera's clock showed and TRUE what the real time was, at the same
+    moment, as `YYYY-MM-DDTHH:MM:SS` (also `YYYYMMDD_HHMMSS`, a space instead of T, or
+    without seconds) or as a time of day alone (`HH:MM:SS`) when only the hours are off.
+    Clips of a matching file name or path are moved by TRUE - CLOCK.
+    """
+    rules: list[ClockOffset] = []
+    for entry in raw_rules or ():
+        usage = f"Invalid --clock-offset {entry!r}; expected PATTERN=CLOCK@TRUE, e.g. DJI_=2025-01-01T00:03:10@2025-01-01T12:00:00"
+        if "=" not in entry or "@" not in entry.split("=", 1)[1]:
+            raise ValueError(usage)
+        pattern, rest = entry.split("=", 1)
+        clock_raw, true_raw = rest.split("@", 1)
+        pattern = pattern.strip().lower()
+        if not pattern:
+            raise ValueError(usage)
+        try:
+            clock_dt, clock_t = _parse_clock(clock_raw)
+            true_dt, true_t = _parse_clock(true_raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --clock-offset {entry!r}: {exc}") from exc
+        if (clock_dt is None) != (true_dt is None):
+            raise ValueError(
+                f"Invalid --clock-offset {entry!r}: give both times with a date, or both without"
+            )
+        if clock_dt is not None and true_dt is not None:
+            delta = true_dt - clock_dt
+        else:
+            delta = true_t - clock_t  # type: ignore[operator]
+            # A time of day alone cannot tell a day apart: use the shorter way round.
+            if delta > timedelta(hours=12):
+                delta -= timedelta(days=1)
+            elif delta <= timedelta(hours=-12):
+                delta += timedelta(days=1)
+        rules.append(ClockOffset(pattern, delta, entry))
+    return rules
+
+
+def apply_clock_offset(
+    date: str, tod: str, rel_path: str, filename: str, offsets: Sequence[ClockOffset]
+) -> tuple[str, str, ClockOffset | None]:
+    """Shift a recording time by the first matching rule."""
+    for rule in offsets:
+        if rule.matches(rel_path, filename):
+            moved = datetime.strptime(date + tod, "%Y%m%d%H%M%S") + rule.delta
+            return moved.strftime("%Y%m%d"), moved.strftime("%H%M%S"), rule
+    return date, tod, None
+
+
+def apply_date_override(
+    date: str, tod: str, rel_path: str, overrides: dict[str, models.DateOverride]
+) -> tuple[str, str, models.DateOverride | None]:
+    """Replace the recording time by the user's entry (matched case-insensitively)."""
+    ov = overrides.get(rel_path.replace("\\", "/").lower())
+    if ov is None:
+        return date, tod, None
+    return ov.date, ov.tod or tod, ov
+
+
+def _fmt_delta(delta: timedelta) -> str:
+    total = int(delta.total_seconds())
+    days, rem = divmod(abs(total), 86400)
+    h, rem = divmod(rem, 3600)
+    m, sec = divmod(rem, 60)
+    return ("-" if total < 0 else "+") + (f"{days}d " if days else "") + f"{h:02d}:{m:02d}:{sec:02d}"
 
 
 def discover_video_files(raw_dir: Path) -> list[Path]:
@@ -418,6 +533,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional PATTERN=TAG rules (repeatable or comma-separated, e.g. DJI_=OSMO,GX=GOPRO).",
     )
     parser.add_argument(
+        "--clock-offset",
+        action="append",
+        default=[],
+        metavar="PATTERN=CLOCK@TRUE",
+        help=(
+            "Correct a camera with a wrong clock (repeatable). Clips whose name or path match "
+            "PATTERN are moved by TRUE minus CLOCK, e.g. "
+            "DJI_=2025-01-01T00:03:10@2025-01-01T12:00:00, or only the hours: GX=03:10:00@12:00:00."
+        ),
+    )
+    parser.add_argument(
         "--scan-speech",
         action="store_true",
         help="Run CPU int8 faster-whisper 'small' pass to detect speech and seed draft_small cues.",
@@ -462,12 +588,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        clock_offsets = parse_clock_offsets(args.clock_offset)
+        date_overrides = models.load_date_overrides()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     video_files = discover_video_files(raw_dir)
     if not video_files:
         print(f"Error: no video files ({', '.join(sorted(VIDEO_EXTS))}) found under {raw_dir}", file=sys.stderr)
         return 1
 
     probed_rows: list[tuple[Path, str, dict[str, Any]]] = []
+    used_offsets: set[str] = set()
+    used_overrides: set[str] = set()
+    unknown_time: list[str] = []
     for vf in video_files:
         rel_path = vf.relative_to(raw_dir).as_posix()
         try:
@@ -475,7 +611,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             print(f"Warning: skipping unreadable file {rel_path}: {exc}", file=sys.stderr)
             continue
+        meta["date"], meta["tod"], offset_rule = apply_clock_offset(
+            meta["date"], meta["tod"], rel_path, vf.name, clock_offsets
+        )
+        meta["date"], meta["tod"], override = apply_date_override(
+            meta["date"], meta["tod"], rel_path, date_overrides
+        )
+        notes = []
+        if offset_rule is not None:
+            notes.append(f"clock offset {_fmt_delta(offset_rule.delta)}")
+            used_offsets.add(offset_rule.raw)
+        if override is not None:
+            notes.append(f"date override ({override.how})")
+            used_overrides.add(rel_path.replace("\\", "/").lower())
+        elif meta.get("date_source") == "mtime":
+            notes.append("recording time unknown, file modification time used")
+            unknown_time.append(rel_path)
+        meta["date_notes"] = notes
         probed_rows.append((vf, rel_path, meta))
+
+    for rule in clock_offsets:
+        if rule.raw not in used_offsets:
+            print(f"Warning: --clock-offset {rule.raw!r} matches no file.", file=sys.stderr)
+    for rel in sorted(set(date_overrides) - used_overrides):
+        print(f"Warning: date_overrides.json entry {rel!r} matches no file.", file=sys.stderr)
+    if unknown_time:
+        print(
+            f"Warning: {len(unknown_time)} clip(s) have no recording time in the file name or metadata; "
+            "the file modification time is used, which can put them on the wrong day. Give them a "
+            f"time in {paths.DATE_OVERRIDES_JSON.name} "
+            '({"schema_version": 1, "clips": {"<rel_path>": {"date": "YYYYMMDD", "tod": "HHMMSS", "how": "user"}}}):',
+            file=sys.stderr,
+        )
+        for rel in unknown_time:
+            print(f"  {rel}", file=sys.stderr)
 
     if not probed_rows:
         print("Error: no readable video clips found.", file=sys.stderr)
@@ -547,6 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     subtitles_source: dict[str, list[models.SourceSubtitleCue]] = {}
 
     clip_abs_paths: dict[str, tuple[Path, bool]] = {}
+    date_notes: dict[str, list[str]] = {}
 
     for vf, rel_path, meta in probed_rows:
         cid = known_cids.get(rel_path)
@@ -578,6 +748,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             has_speech_raw=prev_tech.has_speech_raw if prev_tech else False,
         )
         clip_abs_paths[cid] = (vf, bool(meta["has_audio"]))
+        date_notes[cid] = meta.get("date_notes", [])
 
     technical.update(kept_missing)
     technical = dict(
@@ -614,6 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"  {cid}  day={ed.day_num:02d}  {tech.date} {tech.tod}  "
                 f"{tech.cam:<5s}  {tech.width}x{tech.height}  {hdr}  "
                 f"{tech.src_dur:6.1f}s  {tech.rel_path}"
+                + (f"  [{'; '.join(date_notes[cid])}]" if date_notes.get(cid) else "")
             )
         return 0
 

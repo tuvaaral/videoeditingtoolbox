@@ -2545,6 +2545,131 @@ class ToolboxItemTests(unittest.TestCase):
         self.assertFalse(video_engine._srt_has_text(blank))
         self.assertTrue(video_engine._srt_has_text(real))
 
+    # -- item 7: clock offset and date overrides -----------------------------
+
+    def test_clock_offset_rules_parse_and_apply(self) -> None:
+        rules = ingest_footage.parse_clock_offsets(
+            [
+                "DJI_=2025-01-01T00:03:10@2025-01-01T12:00:00",
+                "gx*.mp4=20250105_235900@20250106_000100",
+                "Cam B=03:10:00@12:00:00",
+                "late=23:50:00@00:10:00",
+            ]
+        )
+        self.assertEqual(
+            [r.delta.total_seconds() for r in rules],
+            [11 * 3600 + 56 * 60 + 50, 120, 8 * 3600 + 50 * 60, 20 * 60],
+        )
+        apply = lambda d, t, rel, rs=rules: ingest_footage.apply_clock_offset(d, t, rel, rel.rsplit("/", 1)[-1], rs)[:2]  # noqa: E731
+        self.assertEqual(apply("20250101", "090000", "cam/DJI_0001.mp4"), ("20250101", "205650"))
+        self.assertEqual(apply("20250105", "235950", "GX010001.MP4"), ("20250106", "000150"))  # Past midnight.
+        self.assertEqual(apply("20250105", "100000", "cam b/x.mp4"), ("20250105", "185000"))
+        self.assertEqual(apply("20250105", "235000", "late.mp4"), ("20250106", "001000"))  # Shorter way round.
+        self.assertEqual(apply("20250105", "100000", "other.mp4"), ("20250105", "100000"))
+        for bad in ("nopattern", "x=2025-01-01T00:00:00", "x=00:00:00@2025-01-01T00:00:00", "=1:00:00@2:00:00", "x=abc@def"):
+            with self.assertRaises(ValueError, msg=bad):
+                ingest_footage.parse_clock_offsets([bad])
+
+    def _ingest_dates(self, root: Path, files: dict, *extra: str) -> tuple[int, str]:
+        """Ingest stub files. `files` maps rel_path to (date, tod, date_source)."""
+        raw = root / "raw"
+        shutil.rmtree(raw, ignore_errors=True)
+        for rel in files:
+            (raw / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raw / rel).write_bytes(b"stub")
+
+        def probe(path: Path) -> dict:
+            date, tod, src = files[path.relative_to(raw).as_posix()]
+            return {"date": date, "tod": tod, "width": 1920, "height": 1080, "fps": "25/1",
+                    "color_transfer": "bt709", "is_hlg": False, "src_dur": 10.0,
+                    "has_audio": True, "encoder": "", "date_source": src}
+
+        err = io.StringIO()
+        with (
+            patch.object(ingest_footage, "probe_video_file", side_effect=probe),
+            patch.object(paths, "TECHNICAL_JSON", root / "technical.json"),
+            patch.object(paths, "EDITORIAL_JSON", root / "editorial.json"),
+            patch.object(paths, "SUBTITLES_SOURCE_JSON", root / "subtitles_source.json"),
+            patch.object(paths, "SELECTS_JSON", root / "selects.json"),
+            patch.object(paths, "DATE_OVERRIDES_JSON", root / "date_overrides.json"),
+            patch.object(paths, "ensure_dirs"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            code = ingest_footage.main(["--raw-dir", str(raw), *extra])
+        return code, err.getvalue()
+
+    def test_ingest_clock_offset_and_date_overrides_keep_clip_ids(self) -> None:
+        root = self.root / "dates"
+        files = {
+            "A_cam/DJI_0001.mp4": ("20250101", "090000", "name"),
+            "B_phone/clip1.mp4": ("20250101", "100000", "quicktime"),
+            "B_phone/Clip2.MP4": ("20250104", "120000", "mtime"),  # Copied: not a recording time.
+        }
+        code, err = self._ingest_dates(root, files)
+        self.assertEqual(code, 0)
+        self.assertIn("1 clip(s) have no recording time", err)
+        self.assertIn("B_phone/Clip2.MP4", err)
+        tech = models.load_technical(root / "technical.json")
+        ids = {t.rel_path: cid for cid, t in tech.items()}
+        self.assertEqual([t.idx for t in tech.values()], [1, 2, 3])
+
+        # The camera clock was 11 h 56 min 50 s slow, so its clip belongs on the evening before.
+        code, err = self._ingest_dates(
+            root, files, "--clock-offset", "dji_=2025-01-01T00:03:10@2025-01-01T12:00:00",
+            "--clock-offset", "nomatch=10:00:00@11:00:00",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("--clock-offset 'nomatch=10:00:00@11:00:00' matches no file", err)
+        tech = models.load_technical(root / "technical.json")
+        dji = tech[ids["A_cam/DJI_0001.mp4"]]
+        self.assertEqual((dji.date, dji.tod), ("20250101", "205650"))
+        self.assertEqual({t.rel_path: cid for cid, t in tech.items()}, ids)  # Ids are permanent.
+        self.assertEqual(tech[ids["A_cam/DJI_0001.mp4"]].idx, 2)  # ... but the order follows time.
+        # A date override (matched without regard to case) goes after the offset and replaces it.
+        models.save_date_overrides(
+            {
+                "b_phone/clip2.mp4": models.DateOverride("20250102", "081500", "user"),
+                "A_CAM/dji_0001.MP4": models.DateOverride("20241231", "", "agent"),
+                "gone.mp4": models.DateOverride("20250103", "000000"),
+            },
+            root / "date_overrides.json",
+        )
+        before = (root / "date_overrides.json").read_bytes()
+        code, err = self._ingest_dates(
+            root, files, "--clock-offset", "dji_=2025-01-01T00:03:10@2025-01-01T12:00:00"
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("have no recording time", err)
+        self.assertIn("'gone.mp4' matches no file", err)
+        tech = models.load_technical(root / "technical.json")
+        editorial = models.load_editorial(root / "editorial.json")
+        c2 = tech[ids["B_phone/Clip2.MP4"]]
+        self.assertEqual((c2.date, c2.tod), ("20250102", "081500"))
+        dji = tech[ids["A_cam/DJI_0001.mp4"]]
+        self.assertEqual((dji.date, dji.tod), ("20241231", "205650"))  # Date replaced, time kept.
+        self.assertEqual(editorial[ids["A_cam/DJI_0001.mp4"]].day_num, 1)
+        self.assertEqual(editorial[ids["B_phone/clip1.mp4"]].day_num, 2)
+        self.assertEqual(editorial[ids["B_phone/Clip2.MP4"]].day_num, 3)
+        self.assertEqual({t.rel_path: cid for cid, t in tech.items()}, ids)
+        # Ingest never rewrites the overrides file, and a new file gets the next free id.
+        self.assertEqual((root / "date_overrides.json").read_bytes(), before)
+        files["B_phone/new.mp4"] = ("20250103", "090000", "name")
+        self._ingest_dates(root, files, "--clock-offset", "dji_=2025-01-01T00:03:10@2025-01-01T12:00:00")
+        tech = models.load_technical(root / "technical.json")
+        self.assertEqual(tech["c004"].rel_path, "B_phone/new.mp4")
+        self.assertEqual({t.rel_path: cid for cid, t in tech.items() if cid != "c004"}, ids)
+
+    def test_ingest_dry_run_shows_date_corrections_and_bad_input_fails(self) -> None:
+        root = self.root / "dry"
+        files = {"A.mp4": ("20250101", "090000", "name")}
+        code, _ = self._ingest_dates(root, files, "--clock-offset", "broken")
+        self.assertEqual(code, 1)
+        (root).mkdir(parents=True, exist_ok=True)
+        (root / "date_overrides.json").write_text('{"schema_version": 1, "clips": {"A.mp4": {"date": "x"}}}')
+        code, _ = self._ingest_dates(root, files)
+        self.assertEqual(code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
