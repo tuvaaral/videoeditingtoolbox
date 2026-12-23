@@ -244,6 +244,8 @@ The validator blocks:
 - Overlapping upper-left titles or overlays crossing segment boundaries
 - Unintended `a_roll` speech overlaps
 
+It also warns (and never blocks) when the audio edge of a beat or cutaway falls inside a speech cue from `library/subtitles_source.json`, within a tolerance of 0.15 s (`SPEECH_EDGE_TOL_S`). The edges counted are the start (`audio_in` or `in`, minus `j_cut_s`) and the end (plus the duration and `l_cut_s`) of each beat, and the start and end of each cutaway that has sound. The warning names the segment, beat, clip, source time, segment time and the cue text. Move the cut into a pause (see Cutting rules in section 5b).
+
 ### Phase 5 — Motion Graphics & GPU Optical Stabilization
 Render HyperFrames titles offline (`.sig` content-hashed, so unchanged assets skip instantly):
 

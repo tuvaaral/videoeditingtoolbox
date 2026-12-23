@@ -28,6 +28,7 @@ EPS = 1e-6
 MIN_VIDEO_SLICE_S = 1.0
 CLIP_OVERLAP_TOL_S = 0.05
 SELECTS_TOL_S = 0.1  # Frame snapping may move an edge slightly past a marked section.
+SPEECH_EDGE_TOL_S = 0.15  # An audio edge this close to a cue's start or end is a pause, not a cut.
 
 
 @dataclass
@@ -158,6 +159,73 @@ def _check_selects(
         warnings.append(f"{used} goes outside the sections the user marked: {marked}")
 
 
+def _clip_text(text: str, limit: int = 60) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _check_speech_edge(
+    ctx: str,
+    what: str,
+    clip_id: str | None,
+    edge: str,
+    src_t: float,
+    seg_t: float,
+    cues: list[SourceSubtitleCue],
+    warnings: list[str],
+) -> None:
+    """Warn when an audio edge (start or end of a slice) falls inside a speech cue."""
+    for cue in cues:
+        if cue.src_in + SPEECH_EDGE_TOL_S < src_t < cue.src_out - SPEECH_EDGE_TOL_S:
+            text = _clip_text(cue.fi or cue.en)
+            warnings.append(
+                f"{ctx}: {what} audio {edge} at {src_t:.2f}s of clip {clip_id!r} "
+                f"(segment time {seg_t:.2f}s) cuts through speech cue {cue.cue_id!r} "
+                f"[{cue.src_in:.2f}s, {cue.src_out:.2f}s] \"{text}\"; "
+                f"cut in a pause instead"
+            )
+
+
+def _check_speech_at_cuts(
+    ctx: str,
+    beat: Beat,
+    p_start: float,
+    raw_dur: float,
+    cues_by_clip: dict[str, list[SourceSubtitleCue]],
+    warnings: list[str],
+) -> None:
+    """Audio edges of a beat and its cutaways vs speech cues.
+
+    The beat's audio runs from `audio_in - j_cut_s` for `raw_dur + j_cut_s + l_cut_s`
+    seconds at 1.0x speed; each cutaway's audio runs from its `audio_in` for its duration.
+    """
+    if beat.clip and beat.in_s is not None:
+        cues = cues_by_clip.get(beat.clip, [])
+        base = beat.audio_in if beat.audio_in is not None else beat.in_s
+        _check_speech_edge(
+            ctx, "beat", beat.clip, "start", base - beat.j_cut_s,
+            p_start - beat.j_cut_s, cues, warnings,
+        )
+        _check_speech_edge(
+            ctx, "beat", beat.clip, "end", base + raw_dur + beat.l_cut_s,
+            p_start + raw_dur + beat.l_cut_s, cues, warnings,
+        )
+    for cw_idx, cw in enumerate(beat.cutaways):
+        cw_dur = _resolve_cutaway_dur(cw.dur, raw_dur)
+        if not cw.clip or cw_dur is None or cw_dur <= EPS or cw.ambience_db is None:
+            continue
+        cues = cues_by_clip.get(cw.clip, [])
+        a_in = cw.audio_in if cw.audio_in is not None else cw.in_s
+        cw_ctx = f"{ctx}/cutaway[{cw_idx}]"
+        _check_speech_edge(
+            cw_ctx, "cutaway", cw.clip, "start", a_in, p_start + cw.at, cues, warnings
+        )
+        _check_speech_edge(
+            cw_ctx, "cutaway", cw.clip, "end", a_in + cw_dur,
+            p_start + cw.at + cw_dur, cues, warnings,
+        )
+
+
 def _check_aroll_subtitles(
     ctx: str,
     beat: Beat,
@@ -169,18 +237,6 @@ def _check_aroll_subtitles(
     cues: list[SourceSubtitleCue],
     warnings: list[str],
 ) -> None:
-    for cue in cues:
-        if cue.src_in + EPS < audio_src_in < cue.src_out - EPS:
-            warnings.append(
-                f"{ctx}: A-roll audio_in ({audio_src_in:.2f}s) slices mid-sentence "
-                f"through cue {cue.cue_id!r} [{cue.src_in:.2f}s, {cue.src_out:.2f}s]"
-            )
-        if cue.src_in + EPS < audio_src_out < cue.src_out - EPS:
-            warnings.append(
-                f"{ctx}: A-roll audio_out ({audio_src_out:.2f}s) slices mid-sentence "
-                f"through cue {cue.cue_id!r} [{cue.src_in:.2f}s, {cue.src_out:.2f}s]"
-            )
-
     if beat.suppress_subtitles:
         return
 
@@ -570,6 +626,11 @@ def validate_project(
                 if beat.l_cut_s > EPS and a_end > seg_dur + EPS:
                     errors.append(
                         f"{b_ctx}: l_cut_s crosses segment end boundary ({a_end:.3f}s > {seg_dur:.3f}s)"
+                    )
+
+                if raw_dur is not None:
+                    _check_speech_at_cuts(
+                        b_ctx, beat, p_start, raw_dur, subtitles_source, warnings
                     )
 
                 if beat.type == "a_roll":

@@ -1773,5 +1773,97 @@ class PipelineIntegrationTests(unittest.TestCase):
                 thread.join()
 
 
+def _one_segment_unit(*beats: models.Beat, unit_id: str = "u1") -> models.UnitTimeline:
+    return models.UnitTimeline(
+        unit_id=unit_id,
+        kind="day",
+        day_number=1,
+        segments=[models.Segment(id="s1", title="Test", beats=list(beats))],
+    )
+
+
+class ToolboxItemTests(unittest.TestCase):
+    """Tests for the planned toolbox items; none need footage or ffmpeg."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.film, self.units, self.library = _make_synthetic_project(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _validate(self, unit: models.UnitTimeline) -> validator.ValidationReport:
+        film = replace(self.film, units=["u1.json"], music_cues=[])
+        with (
+            patch.object(paths, "ROOT", self.root),
+            patch.object(paths, "PROJECT_DIR", self.root / "project"),
+            patch.object(paths, "EDIT_V2", self.root / "project"),
+            patch.object(paths, "RAW_MEDIA_ROOT", self.root / "footage"),
+        ):
+            return validator.validate_project(film, [unit], self.library, probe_music=False)
+
+    # -- item 1: speech check at cuts ---------------------------------
+
+    def test_validator_warns_when_an_audio_edge_cuts_through_speech(self) -> None:
+        # c001 cues: [0.2, 2.2] "Ensimmäinen...", [2.21, 4.5], [9.0, 13.5].
+        def speech_warnings(*beats: models.Beat) -> list[str]:
+            report = self._validate(_one_segment_unit(*beats))
+            self.assertTrue(report.ok, report.errors)
+            return [w for w in report.warnings if "cuts through speech" in w]
+
+        # Edges in pauses or at cue edges: no warning.
+        self.assertEqual(
+            speech_warnings(models.Beat(id="b1", type="a_roll", clip="c001", in_s=2.2, out_s=4.5)),
+            [],
+        )
+        # Start inside a cue; the end (6.0 s) is in silence.
+        got = speech_warnings(models.Beat(id="b1", type="a_roll", clip="c001", in_s=1.0, out_s=6.0))
+        self.assertEqual(len(got), 1)
+        for needle in ("u1/s1/b1", "start", "1.00s", "c001", "c001_01", "Ensimmäinen lause"):
+            self.assertIn(needle, got[0])
+        # A tolerance of a few frames around a cue edge is not a cut.
+        self.assertEqual(
+            speech_warnings(models.Beat(id="b1", type="b_roll", clip="c001", in_s=2.3, out_s=4.4)),
+            [],
+        )
+        # The end of a b_roll beat inside a cue, and the l_cut moving it into one.
+        got = speech_warnings(models.Beat(id="b1", type="b_roll", clip="c001", in_s=5.0, out_s=10.0))
+        self.assertTrue(got and "end" in got[0] and "c001_04" in got[0] and "10.00s" in got[0])
+        self.assertEqual(
+            speech_warnings(models.Beat(id="b1", type="a_roll", clip="c001", in_s=5.0, out_s=8.0)), []
+        )
+        other = models.Beat(id="b2", type="b_roll", clip="c002", in_s=0.0, out_s=3.0)
+        got = speech_warnings(
+            models.Beat(id="b1", type="a_roll", clip="c001", in_s=5.0, out_s=8.0, l_cut_s=2.0), other
+        )
+        self.assertEqual(len(got), 1)
+        self.assertIn("10.00s", got[0])
+        # j_cut_s moves the start edge: 2.6 - 1.0 = 1.6 s is inside c001_01.
+        got = speech_warnings(
+            other, models.Beat(id="b1", type="a_roll", clip="c001", in_s=2.6, out_s=4.5, j_cut_s=1.0)
+        )
+        self.assertTrue(got and "1.60s" in got[0])
+        # audio_in replaces `in` as the audio start.
+        got = speech_warnings(
+            models.Beat(id="b1", type="b_roll", clip="c001", in_s=6.0, out_s=8.0, audio_in=1.0)
+        )
+        self.assertTrue(got and "1.00s" in got[0])
+
+    def test_speech_check_covers_cutaways_and_skips_muted_ones(self) -> None:
+        def cutaway_beat(**kw: object) -> models.Beat:
+            cw = models.Cutaway(at=0.0, dur=2.0, clip="c001", in_s=1.0, **kw)
+            return models.Beat(id="b1", type="b_roll", clip="c002", in_s=0.0, out_s=4.0, cutaways=[cw])
+
+        report = self._validate(_one_segment_unit(cutaway_beat()))
+        warn = [w for w in report.warnings if "cuts through speech" in w]
+        self.assertTrue(any("cutaway[0]" in w and "start" in w and "c001_01" in w for w in warn))
+        self.assertTrue(any("cutaway[0]" in w and "end" in w and "3.00s" in w for w in warn))
+        report = self._validate(_one_segment_unit(cutaway_beat(ambience_db=None)))
+        self.assertFalse([w for w in report.warnings if "cuts through speech" in w])
+        # Never an error.
+        self.assertTrue(report.ok)
+
+
 if __name__ == "__main__":
     unittest.main()
