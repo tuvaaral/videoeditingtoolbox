@@ -5,7 +5,7 @@ A template repository for code-driven documentary edits: JSON edit decisions com
 ## Commands
 
 ```bash
-# All tests (pure logic: no ffmpeg, footage or film.json needed; runs in well under a second)
+# All tests (no footage or film.json needed; about half a minute, tests that need ffmpeg skip without it)
 python3 -m unittest -v tests/test_pipeline_integration.py
 
 # One test
@@ -37,6 +37,10 @@ Edit decisions and clip facts are kept apart, and everything is addressed in sou
 - **Caching:** each stage names its output by a hash of its inputs, so a change re-renders only what depends on it. A new render parameter must be added to the matching hash function (`video_slice_hash`, `audio_slice_hash`, `segment_video_hash`, `_stem_hash`), or stale cache files are reused.
 - **`--audio-only`:** re-renders audio slices, stems and the master, then remuxes into the existing MP4 without re-encoding video.
 - **Subtitles:** `subtitle_engine.py` projects source-anchored cues onto the compiled timeline and writes ASS (burn-in) and SRT. The primary cue field is named `fi` whatever the language; the primary SRT name and the soft-track language tag follow `film.json` `language` (`video_engine._SUBTITLE_LANGS` maps codes to MP4 tags).
+- **Speech scan:** `v2/speech_scan.py` holds the pure logic of `ingest_footage.py --scan-speech`: the hallucination filter (`classify`, `filter_candidates`) and `merge_rescan`, which keeps existing cues and uses the ledger `library/speech_scan.json` (models `ScannedCue`) so that removed cues stay removed. `--language auto` sets `SourceSubtitleCue.lang` per cue.
+- **Ingest dates:** probe time, then `--clock-offset` (not stored, repeat it on every ingest), then `library/date_overrides.json` (`DateOverride`, read-only for ingest). Ids never depend on the date.
+- **English track:** `models.english_text` (`en`, or the primary text for English speech) feeds `ProjectedCue.en`; `write_scope_srts` leaves blank cues out and does not write an empty `_en.srt`, and `mux_scope` skips SRTs without text.
+- **Review and audit tools:** `cut_context.py` (strips past the cut), `check_overlap.py` (frame fingerprints against an earlier film, cached in `cache/fingerprints/`), `split_reels.py` (scdet), and `audit_audio.py --shot-loudness`. The validator's speech-at-cuts warning is `_check_speech_at_cuts`.
 - **Clip review:** `scripts/review_clips.py` is a standard-library web server on 127.0.0.1 with one page, `review_clips.html`. It encodes 720p previews to `cache/clip_previews/` (change `PREVIEW_TAG` with the encoder settings) and writes the marks to `library/selects.json`. The validator warns when an edit leaves the marked sections.
 - **Style and target:** `scripts/choose_style.py` saves a choice from the tracked `styles.json` in `film.json` (`style`, `target`, and the target's `target_runtime_min`). `v2/styles.py` loads the file, prints the guide (`--show`) and compares the median shot length with the style in `--validate` and `--storyboard`. It never blocks a render. A target with `"frame": "vertical"` makes `save_choice` set `delivery` to 1080×1920, and a horizontal one sets it back.
 - **Vertical 9:16:** `paths.VERTICAL` is read from `film.json` `delivery` at import and drives everything: `paths.frame_size`, the crop in `media._vertical_crop_filter` (moved by `focus_x` on beats, cutaways and editorial clips), the ASS header, `compositions/vertical/`, `cache/titles_vertical/` and `_vertical` in output names. Tests patch `paths.VERTICAL`. Landscape slice hashes do not include `focus_x`.
@@ -63,6 +67,10 @@ Edit decisions and clip facts are kept apart, and everything is addressed in sou
 - User marks live in `library/selects.json`, apart from `editorial.json`, so that agent edits and `ingest_footage.py --force` cannot overwrite them. They go before `best_windows`. Agents read this file and never write it.
 - The user chooses the style and target. Ask before writing an edit when `film.json` has none, then follow `choose_style.py --show`.
 - The unused-clip role is `discard`.
+- `lang` on a cue is written only when set, so old libraries stay byte-identical. Cues without it are in the `film.json` language.
+- A rescan merges: it never replaces existing cues, and a cue found in `speech_scan.json` but missing from `subtitles_source.json` counts as removed on purpose. A library from before the ledger gets no new cues until `--force`.
+- No blank English track: cues without English text are left out of `_en.srt`, an empty file is not written, and the validator warns. English speech (`lang: "en"`) supplies its own English text.
+- `duck_gain_db` is an absolute music gain, not an amount of ducking (see `editing.md` section 5b).
 - Re-ingest matches files by `rel_path`, then by unique name and duration when the old path is gone. It never deletes library entries without `--force`.
 
 ## Status
@@ -75,13 +83,15 @@ Edit decisions and clip facts are kept apart, and everything is addressed in sou
 - The style and target choice (optional Phase 3b) is covered by unit tests and was tried on a real cut. The set in `styles.json` is a first suggestion; the user has not reviewed it.
 - The clip review tool (optional Phase 2b) is tested with unit tests and in headless Chromium on real H.264, MPEG-2 and ProRes clips. The user has not tried it yet. Projects copied from an older template do not have it.
 - Vertical targets (`reel`, `long_reel`, `story`) are covered by unit tests, and a vertical final and a preview were rendered from real 1080p clips (size, frame count, titles, subtitles, framing and loudness checked). The safe-area margins are third-party estimates and have not been checked in an app.
+- The ten planned items (speech check at cuts, `cut_context.py`, `--shot-loudness`, `check_overlap.py`, hallucination filter and rescan ledger, English-track checks, `--clock-offset` and `date_overrides.json`, `--language auto`, `split_reels.py`, handbook section 5b) are done and covered by unit tests with synthetic data and ffmpeg-generated clips. None has been run on real footage, and the real Whisper model was never used for the filter and `--language auto` (a scripted fake stood in; `multilingual` needs faster-whisper 1.1+). The thresholds (speech edge 0.15 s, overlap 0.85 and 4 frames, loudness 6 dB, `scdet` 7.0, filter limits) are first guesses.
 
 ## Next steps
 
-- Planned with the user: validator warning for cuts during speech, a view of the frames after an out point, per-shot loudness, overlap check against an earlier film, Whisper hallucination filter, warning for an empty English track, handbook additions, a clock offset per camera and date overrides at ingest, `--language auto` for mixed speech, and a tool that splits an edited reel into its shots.
+- Try the new tools on a real project and adjust the thresholds listed above.
 - Known loose ends, to pick up only if wanted:
   1. `build.py --verify-seam` still writes `cache/plans/seam_verify_fi.srt` whatever the language (a cache fixture, not a deliverable).
   2. `video_engine._SUBTITLE_LANGS` lists 12 languages; other two-letter codes get the MP4 tag `und`.
   3. `DENOISE_MIX` and `DENOISE_MIX_MUSIC` wait for the user's listening verdict (comparison files are kept outside the repo).
   4. Mastering in `audio_engine.py` is fixed at -14 LUFS, so another `delivery.target_lufs` only makes the final check fail. The picture is always 1920×1080 or 1080×1920; `delivery.width` and `height` only choose the shape. In 16:9, a source with another shape is stretched.
   5. There is no dependency manifest (`requirements.txt` or `pyproject.toml`); the install line is in `README.md`.
+  6. `check_overlap.py` compares the source frames, not the rendered ones: stabilisation, vertical crops by `focus_x` and speed ramps are not reproduced. `audit_audio.py --shot-loudness` has no K-weighting and skips cutaway ambience. `split_reels.py` re-encodes once per shot (slow for long reels).

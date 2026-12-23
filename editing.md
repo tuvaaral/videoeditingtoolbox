@@ -435,9 +435,24 @@ These subtle issues are already solved in `scripts/v2/`:
 
 ---
 
+## 5b. Cutting and Sound Rules of Thumb
+
+These are editorial habits, not render rules. The validator checks the first one; the others are for the person or agent who writes the edit.
+
+1. **Cut in speech pauses.** An `in` or `out` (including the overhang of `j_cut_s` and `l_cut_s`, and the edges of a cutaway) that lands inside a spoken sentence cuts the word in half. Put the edge in the gap between two cues of `library/subtitles_source.json`, or at the very start or end of one. `build.py --validate` warns when an audio edge is more than 0.15 s inside a cue, naming the beat, clip, time and cue text. A J or L cut is the tool for moving the picture away from speech without cutting the speech.
+2. **Let an action shot run until the action has settled.** Do not leave a shot at the peak of the movement (the rider at the top of the jump, the wave at its crest): the eye expects the landing, the splash or the pause. End when the movement has finished, the camera has stopped, or the subject has left the frame. Look at what happens after your `out`: `cut_context.py` shows the frames up to several seconds past the cut, and the same goes for the frames before the `in` (a shot that starts after the action started feels late). The shortest slice is 1.0 s.
+3. **No music over good live sound.** When the clip's own sound is the point (a person speaking, a river, an engine, a crowd, a bell), leave the music cue out of that stretch or end it before. Music only ducks under `a_roll` speech; it never ducks for the live sound of a `b_roll` or cutaway, which is lowered by `ambience_duck_db` for the whole length of the cue and is easily buried. Start music where the sound of the shot is only wind or noise, and end the cue at a cut. See `audit_audio.py --shot-loudness` for shots that are loud or quiet compared with the rest.
+4. **`duck_gain_db` is an absolute level, not an amount of ducking.** In `audio_engine.py` the music cue is first normalised to -16 LUFS on its own. Its volume is then `base_gain_db` (default -5.5 dB), and under speech it moves to `duck_gain_db` (default -15.5 dB) with 0.55 s ramps before and after each stretch of `a_roll` speech (stretches less than 0.4 s apart count as one). Both numbers are gains on the same scale, so:
+   - the depth of the duck is `base_gain_db - duck_gain_db` (10 dB with the defaults). If you raise `base_gain_db` to -3 and leave `duck_gain_db`, the music ducks 12.5 dB; change both to keep the same depth;
+   - a `duck_gain_db` above `base_gain_db` makes the music louder under speech;
+   - the values are relative to the normalised music, not to the speech or to the final master. The whole mix is mastered to -14 LUFS afterwards, so only the balance between music and speech is decided here.
+   `ambience_duck_db` is different: it is a relative attenuation (default -5.5 dB, `film.json.example` uses -5.0) of the ambience stem (`b_roll` and cutaway sound) over the whole cue, with the cue's fades. Standalone `b_roll` ambience that overlaps `a_roll` speech through a J or L cut is also lowered by a fixed -10 dB (`DEFAULT_DUCK_DB` in `compiler.py`; there is no JSON field for it).
+
+---
+
 ## 6. Running the Toolbox Self-Test
 
-After cloning or modifying scripts in `scripts/`, verify all pipeline invariants in under a second:
+After cloning or modifying scripts in `scripts/`, verify the pipeline invariants (about half a minute; the few tests that need `ffmpeg` are skipped when it is missing):
 
 ```bash
 python -m unittest -v tests/test_pipeline_integration.py

@@ -33,12 +33,17 @@ python scripts/ingest_footage.py --raw-dir /path/to/your/footage --scan-speech -
    - Per-clip spoken subtitle cues anchored to raw source clip timestamps
      (`src_in`, `src_out`), with primary-language text (`fi`), English
      translation (`en`), `status` (`draft_small`, `aligned`, `verified`),
-     `check` flag, and `whisper_raw`.
+     `check` flag, and `whisper_raw`. The optional `lang` holds the spoken language of
+     the cue (`"en"`, set by `ingest_footage.py --scan-speech --language auto`, or by
+     hand); without it a cue is in the `film.json` language. A cue spoken in English
+     uses its primary text as the English subtitle when `en` is empty.
    - Refine draft cues with word-level alignment via:
      ```bash
      python scripts/align_source_subs.py --unaligned-used
      ```
    - Cues marked `"status": "verified"` are never overwritten by the aligner.
+   - A speech scan drops typical Whisper hallucinations before writing cues, and a
+     rescan keeps the cues you edited or removed (see `speech_scan.json` below).
 
 4. `selects.json` (optional, marked by the user)
    - The sections of each clip that the user wants in the edit: `[{in, out, note}]`
@@ -46,3 +51,21 @@ python scripts/ingest_footage.py --raw-dir /path/to/your/footage --scan-speech -
      clip; a clip without an entry has not been reviewed.
    - Written by `python scripts/review_clips.py` only. Ingest never changes it, and
      `build.py --validate` warns when an edit goes outside the marks.
+
+5. `speech_scan.json` (machine-generated ledger)
+   - `{"schema_version": 1, "clips": {"c001": [{"src_in", "src_out", "text"}]}}`: every
+     cue that a speech scan produced, per clip. A cue that is in the ledger but no longer
+     in `subtitles_source.json` was removed on purpose, and a rescan does not bring it
+     back. Written by `ingest_footage.py --scan-speech`; `--force` starts it over.
+     Do not edit it by hand.
+
+6. `date_overrides.json` (optional, written by the user or an agent)
+   - Recording times for clips whose time is unknown or wrong (ingest warns about clips
+     that only have a file modification time):
+     ```json
+     {"schema_version": 1, "clips": {"<rel_path>": {"date": "YYYYMMDD", "tod": "HHMMSS", "how": "user"}}}
+     ```
+   - `rel_path` is the clip's path in `technical.json`, matched without regard to case.
+     `tod` is optional (the clip's own time of day is kept). An entry is applied after
+     `--clock-offset`. Ingest only reads this file, so entries survive every re-ingest,
+     and clip ids never change.

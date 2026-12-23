@@ -54,7 +54,7 @@ cp days/00_opening.json.example days/00_opening.json
 cp days/01_day1.json.example days/01_day1.json
 cp days/09_outro.json.example days/09_outro.json
 
-# Self-test
+# Self-test (the few tests that need ffmpeg are skipped when it is missing)
 python3 -m unittest -v tests/test_pipeline_integration.py
 ```
 
@@ -82,15 +82,18 @@ The agent can look at frames, write the JSON, run the renders and fix what the v
 
 ## Included Scripts
 
-- `scripts/ingest_footage.py` — Scan raw footage into `library/{technical,editorial,subtitles_source}.json` (+ optional Whisper speech scan)
+- `scripts/ingest_footage.py` — Scan raw footage into `library/{technical,editorial,subtitles_source}.json` (+ optional Whisper speech scan with a hallucination filter and `--language auto` for mixed speech; `--clock-offset` for a camera with a wrong clock)
 - `scripts/vet_clips.py` — Generate per-day contact sheets and 1 fps HLG-tonemapped vetting strips
 - `scripts/review_clips.py` — Optional browser tool for watching the clips and marking the sections to use in the edit
 - `scripts/choose_style.py` — Optional choice of editing style and target from `styles.json`, saved in `film.json`
 - `scripts/align_source_subs.py` — Source-clip-anchored `faster-whisper medium` word alignment
 - `scripts/stabilize_gyroflow.py` — GPU Vulkan optical Gyroflow stabilization into `cache/gyroflow/`
 - `scripts/render_titles.py` — Offline HyperFrames motion graphics + YouTube thumbnail generator
-- `scripts/audit_audio.py` — Whole-film audio continuity & RMS loudness jump auditor
-- `scripts/build.py` — Modular validator, storyboarder, 720p HUD previewer, and 1080p EBU R128 masterer (`--final`, `--no-burn-subs`, `--audio-only`)
+- `scripts/audit_audio.py` — Whole-film audio continuity & RMS loudness jump auditor; `--shot-loudness` reports the loudness of every shot with a suggested `audio_gain_db`
+- `scripts/cut_context.py` — Image strip per beat with frames from before the in point to seconds after the out point
+- `scripts/check_overlap.py` — Flag beats that reuse footage from an earlier finished film (frame fingerprints)
+- `scripts/split_reels.py` — Split an edited reel into one file per shot with the `scdet` filter
+- `scripts/build.py` — Modular validator (also warns about cuts through speech and about an empty English subtitle track), storyboarder, 720p HUD previewer, and 1080p EBU R128 masterer (`--final`, `--no-burn-subs`, `--audio-only`)
 
 ## License
 
