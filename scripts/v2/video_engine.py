@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -516,6 +517,18 @@ def _subtitle_track_tag(language: str) -> tuple[str, str]:
     return "und", code or "Primary"
 
 
+_SRT_TIMING = re.compile(r"\d+:\d\d:\d\d[,.]\d+\s*-->")
+
+
+def _srt_has_text(path: Path) -> bool:
+    """True when an SRT file has at least one cue with text (no blank track is muxed)."""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.isdigit() and not _SRT_TIMING.match(line):
+            return True
+    return False
+
+
 def mux_scope(
     plan: CompiledPlan,
     seg_videos: list[Path],
@@ -548,9 +561,8 @@ def mux_scope(
     ):
         if candidate_raw is not None:
             candidate = Path(candidate_raw)
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                if candidate.read_text(encoding="utf-8").strip():
-                    soft_srts.append((candidate, lang, title))
+            if candidate.is_file() and _srt_has_text(candidate):
+                soft_srts.append((candidate, lang, title))
 
     target = Path(out_mp4)
     target.parent.mkdir(parents=True, exist_ok=True)

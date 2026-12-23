@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from . import paths
-from .models import CompiledPlan, CompiledSegment, ProjectedCue, SourceSubtitleCue
+from .models import (
+    CompiledPlan,
+    CompiledSegment,
+    ProjectedCue,
+    SourceSubtitleCue,
+    english_text,
+)
 
 MIN_CUE_DUR_S = 0.25
 MIN_GAP_S = 0.04
@@ -156,8 +162,13 @@ def _enforce_monotonic_gaps(
 def project_segment_subtitles(
     seg: CompiledSegment,
     sub_library: dict[str, Any],
+    primary_language: str = "",
 ) -> list[ProjectedCue]:
-    """Project source subtitle cues onto a CompiledSegment's active a_roll beats."""
+    """Project source subtitle cues onto a CompiledSegment's active a_roll beats.
+
+    `primary_language` (film.json `language`) lets English speech supply its own English
+    text; see `models.english_text`.
+    """
     clips_map = _extract_clips_map(sub_library)
     projected: list[ProjectedCue] = []
 
@@ -214,7 +225,7 @@ def project_segment_subtitles(
                     tl_start=seg.tl_start + local_start,
                     tl_end=seg.tl_start + local_end,
                     fi=cue.fi,
-                    en=cue.en,
+                    en=english_text(cue, primary_language),
                     status=cue.status,
                     check=cue.check,
                 )
@@ -226,10 +237,11 @@ def project_segment_subtitles(
 def project_plan_subtitles(
     plan: CompiledPlan,
     sub_library: dict[str, Any],
+    primary_language: str = "",
 ) -> CompiledPlan:
     """Populate seg.subtitles for every segment in a CompiledPlan."""
     for seg in plan.segments:
-        seg.subtitles = project_segment_subtitles(seg, sub_library)
+        seg.subtitles = project_segment_subtitles(seg, sub_library, primary_language)
     return plan
 
 
@@ -262,7 +274,12 @@ def write_scope_srts(
     fi_srt: Path,
     en_srt: Path,
 ) -> tuple[Path, Path]:
-    """Write scope-global primary-language and English SRT files matching per-segment ASS cues."""
+    """Write scope-global primary-language and English SRT files matching per-segment ASS cues.
+
+    The English file only holds cues that have English text, numbered from 1. When no cue
+    has any, it is not written (and a file left from an earlier run is removed), so that
+    no blank English track is muxed or uploaded.
+    """
     fi_path = Path(fi_srt)
     en_path = Path(en_srt)
     fi_path.parent.mkdir(parents=True, exist_ok=True)
@@ -281,13 +298,17 @@ def write_scope_srts(
             fi_blocks.append(
                 f"{idx}\n{fmt_srt(g_start)} --> {fmt_srt(g_end)}\n{fi_wrapped}\n"
             )
-            en_blocks.append(
-                f"{idx}\n{fmt_srt(g_start)} --> {fmt_srt(g_end)}\n{en_wrapped}\n"
-            )
+            if en_wrapped:
+                en_blocks.append(
+                    f"{len(en_blocks) + 1}\n{fmt_srt(g_start)} --> {fmt_srt(g_end)}\n{en_wrapped}\n"
+                )
             idx += 1
 
     fi_path.write_text("\n".join(fi_blocks), encoding="utf-8")
-    en_path.write_text("\n".join(en_blocks), encoding="utf-8")
+    if en_blocks:
+        en_path.write_text("\n".join(en_blocks), encoding="utf-8")
+    else:
+        en_path.unlink(missing_ok=True)
     return fi_path, en_path
 
 

@@ -145,6 +145,34 @@ class SourceSubtitleCue:
     lang: str = ""  # Spoken language of the cue (ISO 639-1); empty means film.json `language`.
 
 
+_ENGLISH_MARKERS = frozenset(
+    "the and are you your that this with have has they there what just but very about "
+    "would could because from it's i'm don't".split()
+)
+
+
+def english_text(cue: SourceSubtitleCue, primary_language: str = "") -> str:
+    """The text of the English subtitle track for a cue ('' when there is none).
+
+    This is `en`, or, when the cue is spoken in English (`lang`, else the film language),
+    the primary text itself.
+    """
+    en = cue.en.strip()
+    if en:
+        return en
+    if (cue.lang or primary_language).lower() == "en":
+        return cue.fi.strip()
+    return ""
+
+
+def looks_english(text: str) -> bool:
+    """Rough check for English text, for a warning only (never changes a render)."""
+    words = re.findall(r"[a-z']+", text.lower())
+    if len(words) < 3:
+        return False
+    return sum(w in _ENGLISH_MARKERS for w in words) >= 2
+
+
 @dataclass
 class ScannedCue:
     """A cue that a speech scan produced, kept in library/speech_scan.json (the scan ledger)."""

@@ -415,7 +415,7 @@ def _run_storyboard() -> int:
         return 1
 
     plan = compiler.compile_plan(film, units, library, "full", save=True)
-    subtitle_engine.project_plan_subtitles(plan, library[2])
+    subtitle_engine.project_plan_subtitles(plan, library[2], film.language)
     sb_paths = storyboard.write_storyboards(plan, paths.REVIEW_DIR, film=film)
     sub_review = subtitle_engine.write_subtitles_review(
         library[2], paths.REVIEW_DIR / "subtitles_review.md", plan=plan
@@ -452,7 +452,7 @@ def _run_verify_seam(no_music: bool = False, fast_audio: bool = False) -> int:
         return 1
 
     plan = compiler.compile_plan(film, units, library, "full", save=False)
-    subtitle_engine.project_plan_subtitles(plan, library[2])
+    subtitle_engine.project_plan_subtitles(plan, library[2], film.language)
     models.save_compiled_plan(plan, paths.PLANS_CACHE_DIR / "seam_verify.json")
 
     fi_srt = paths.PLANS_CACHE_DIR / "seam_verify_fi.srt"
@@ -499,7 +499,7 @@ def _run_verify_seam(no_music: bool = False, fast_audio: bool = False) -> int:
         )
     print("Seam verification PASS:")
     print(f"  MP4:        {out_mp4}")
-    print(f"  SRTs:       {en_srt}, {fi_srt}")
+    print(f"  SRTs:       {', '.join(str(p) for p in (en_srt, fi_srt) if p.is_file()) or '(none)'}")
     print(
         f"  Streams:    video={v_info['video_codec']} ({v_info['time_base']}), "
         f"audio={v_info['audio_codec']}, sub={v_info['subtitle_codec']}"
@@ -541,7 +541,7 @@ def _run_render_mode(
         return 1
 
     plan = compiler.compile_plan(film, units, library, scope_kind, scope_value, save=True)
-    subtitle_engine.project_plan_subtitles(plan, library[2])
+    subtitle_engine.project_plan_subtitles(plan, library[2], film.language)
 
     out_paths = _scope_output_paths(mode, plan, film=film, burn_subs=burn_subs)
     out_mp4 = out_paths["mp4"]
@@ -633,7 +633,10 @@ def _run_render_mode(
     print(f"{label} PASS ({plan.scope_slug}, {quality}):")
     print(f"  MP4:      {out_mp4}")
     if not audio_only:
-        print(f"  SRTs:     {en_srt}, {fi_srt}")
+        written = [p for p in (en_srt, fi_srt) if p.is_file()]
+        print(f"  SRTs:     {', '.join(str(p) for p in written) or '(none)'}")
+        if not en_srt.is_file():
+            print("  No English subtitle track: no cue has English text.")
     if yt_desc is not None:
         print(f"  YouTube:  {yt_desc}")
     print(

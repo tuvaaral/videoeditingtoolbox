@@ -267,6 +267,10 @@ The validator blocks:
 
 It also warns (and never blocks) when the audio edge of a beat or cutaway falls inside a speech cue from `library/subtitles_source.json`, within a tolerance of 0.15 s (`SPEECH_EDGE_TOL_S`). The edges counted are the start (`audio_in` or `in`, minus `j_cut_s`) and the end (plus the duration and `l_cut_s`) of each beat, and the start and end of each cutaway that has sound. The warning names the segment, beat, clip, source time, segment time and the cue text. Move the cut into a pause (see Cutting rules in section 5b).
 
+The validator also checks the languages of the subtitles the edit shows, and only warns:
+- **English track empty or partly blank:** when no used cue has English text (`en`), or only some do. Cues without English text are left out of the English `.srt`.
+- **English speech in a film of another language:** cues tagged `lang: "en"` while `film.json` `language` is another one (their English text is used for the English track as well), and untagged cues that look like English (a rough check). Tag them with `"lang": "en"` or scan with `--language auto`.
+
 ### Phase 5 — Motion Graphics & GPU Optical Stabilization
 Render HyperFrames titles offline (`.sig` content-hashed, so unchanged assets skip instantly):
 
@@ -374,7 +378,7 @@ python scripts/build.py --full --final
 
 Outputs in `out/`:
 - `{slug}_1080p_nosubs.mp4` / `{slug}_1080p.mp4` — `1920×1080`, CFR at `film.json` `delivery.fps` (default `30000/1001`), H.264 High L4.1 (`bt709`, `+faststart`), stereo AAC 256 kbps, two-pass EBU R128 (`-14.0 ± 0.5 LUFS`, `TP ≤ -1.0 dBFS`). With a vertical target the size is `1080×1920` and the name is `{slug}_vertical_1080p.mp4`.
-- `{slug}_{language}.srt` (primary language from `film.json`, e.g. `_fi.srt`) and `{slug}_en.srt` — matching cue counts. The cue text field in `library/subtitles_source.json` is named `fi` whatever the language.
+- `{slug}_{language}.srt` (primary language from `film.json`, e.g. `_fi.srt`) and `{slug}_en.srt`. The cue text field in `library/subtitles_source.json` is named `fi` whatever the language. The English file only holds cues that have English text, so its cue count can be lower; when no cue has any, it is **not written** (a file from an earlier run is removed) and no English track is muxed. A cue spoken in English (`lang: "en"`, or the film language is `en`) uses its primary text as its English text.
 - `youtube_description.txt` — exact `MM:SS` chapters starting at `00:00 Intro` + CC-BY 4.0 music attributions.
 - `{slug}_thumbnail_1280x720.jpg` — generated if `thumbnail` is configured in `film.json`.
 

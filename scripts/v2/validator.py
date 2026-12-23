@@ -236,12 +236,19 @@ def _check_aroll_subtitles(
     seg_dur: float,
     cues: list[SourceSubtitleCue],
     warnings: list[str],
+    used_cues: list[tuple[str, SourceSubtitleCue]] | None = None,
 ) -> None:
     if beat.suppress_subtitles:
         return
 
     whitelist = set(beat.subtitle_ids) if beat.subtitle_ids is not None else None
     active_cues = [c for c in cues if whitelist is None or c.cue_id in whitelist]
+    if used_cues is not None:
+        used_cues.extend(
+            (f"{beat.clip}/{c.cue_id}", c)
+            for c in active_cues
+            if _intervals_overlap(c.src_in, c.src_out, audio_src_in, audio_src_out)
+        )
 
     has_verified_or_aligned = any(
         c.status in ("aligned", "verified")
@@ -271,6 +278,59 @@ def _check_aroll_subtitles(
         elif proj_dur > 7.0 + EPS:
             warnings.append(
                 f"{ctx}: projected cue {cue.cue_id!r} duration {proj_dur:.2f}s > 7.00s"
+            )
+
+
+def _check_subtitle_languages(
+    primary_language: str,
+    used: list[tuple[str, SourceSubtitleCue]],
+    warnings: list[str],
+) -> None:
+    """Warn about an empty or partly blank English track and about English speech.
+
+    `used` holds (clip/cue id, cue) for every cue that the edit shows. The English track
+    uses `en`, or the primary text itself for cues spoken in English.
+    """
+    unique = list(dict(used).items())
+    if not unique:
+        return
+    primary = (primary_language or "fi").lower()
+
+    def names(ids: list[str]) -> str:
+        shown = ", ".join(ids[:8])
+        return shown + (f" and {len(ids) - 8} more" if len(ids) > 8 else "")
+
+    blank = [cid for cid, c in unique if not models.english_text(c, primary)]
+    if len(blank) == len(unique):
+        warnings.append(
+            f"English subtitle track would be empty: none of the {len(unique)} subtitle cue(s) "
+            "used in the edit has English text (`en`), so no English .srt is written and no "
+            "English track is muxed. Add translations to library/subtitles_source.json, or "
+            "ignore this if you do not want an English track"
+        )
+    elif blank:
+        warnings.append(
+            f"{len(blank)} of {len(unique)} subtitle cue(s) used in the edit have no English text "
+            f"and are left out of the English track: {names(blank)}"
+        )
+
+    if primary != "en":
+        english = [cid for cid, c in unique if c.lang.lower() == "en"]
+        if english:
+            warnings.append(
+                f"{len(english)} subtitle cue(s) are English speech, but film.json language is "
+                f"{primary!r}: the primary track shows their English text as it is, and the "
+                f"English track uses it too: {names(english)}"
+            )
+        guessed = [
+            cid for cid, c in unique
+            if not c.lang and not c.en.strip() and models.looks_english(c.fi)
+        ]
+        if guessed:
+            warnings.append(
+                f"{len(guessed)} subtitle cue(s) without an English text look like English speech, "
+                f"but film.json language is {primary!r}; set \"lang\": \"en\" on them "
+                f"(or scan with --language auto) so the English track uses their text: {names(guessed)}"
             )
 
 
@@ -327,6 +387,7 @@ def validate_project(
     for cid, ed in editorial.items():
         _check_focus_x(f"editorial.json {cid}", ed.focus_x, errors)
 
+    used_subtitle_cues: list[tuple[str, SourceSubtitleCue]] = []
     seen_units: set[str] = set()
     seen_segments: set[str] = set()
     seen_overlays: set[str] = set()
@@ -655,6 +716,7 @@ def validate_project(
                             seg_dur,
                             subtitles_source.get(beat.clip, []),
                             warnings,
+                            used_subtitle_cues,
                         )
 
             audio_span_dur = audio_max - audio_min
@@ -729,6 +791,8 @@ def validate_project(
                         f"{seg_ctx}: overlapping upper-left titles {n1} [{s1:.2f}s, {e1:.2f}s] "
                         f"and {n2} [{s2:.2f}s, {e2:.2f}s]"
                     )
+
+    _check_subtitle_languages(film.language, used_subtitle_cues, warnings)
 
     for clip_id, usages in day_clip_usages.items():
         segs_seen = list(

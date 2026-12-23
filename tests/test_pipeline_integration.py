@@ -2430,6 +2430,121 @@ class ToolboxItemTests(unittest.TestCase):
         self.assertEqual(align_source_subs.clip_language([cue("en"), cue("sv")], "fi"), "fi")
         self.assertEqual(align_source_subs.clip_language([cue("")], "fi"), "fi")
 
+    # -- item 6: empty or blank English subtitle track ---------------------
+
+    def _with_subs(self, subs: dict) -> None:
+        self.library = (self.library[0], self.library[1], subs)
+
+    def _lang_warnings(self, beat: models.Beat | None = None, language: str = "fi") -> list[str]:
+        beat = beat or models.Beat(id="b1", type="a_roll", clip="c001", in_s=0.0, out_s=5.0)
+        film = replace(self.film, units=["u1.json"], music_cues=[], language=language)
+        with (
+            patch.object(paths, "ROOT", self.root),
+            patch.object(paths, "PROJECT_DIR", self.root / "project"),
+            patch.object(paths, "EDIT_V2", self.root / "project"),
+            patch.object(paths, "RAW_MEDIA_ROOT", self.root / "footage"),
+        ):
+            report = validator.validate_project(
+                film, [_one_segment_unit(beat)], self.library, probe_music=False
+            )
+        self.assertTrue(report.ok, report.errors)
+        return [
+            w for w in report.warnings
+            if "English subtitle track" in w or "no English text" in w or "English speech" in w
+            or "look like English" in w
+        ]
+
+    def test_validator_warns_about_an_empty_or_partly_blank_english_track(self) -> None:
+        cues = self.library[2]["c001"]
+        self.assertEqual(self._lang_warnings(), [])  # The synthetic project has translations.
+
+        self._with_subs({"c001": [replace(c, en="") for c in cues]})
+        got = self._lang_warnings()
+        self.assertEqual(len(got), 1)
+        self.assertIn("would be empty", got[0])
+
+        partly = [replace(cues[0], en=""), cues[1], replace(cues[2], en="  ")]
+        self._with_subs({"c001": partly})
+        got = self._lang_warnings()
+        self.assertEqual(len(got), 1)
+        self.assertIn("no English text", got[0])
+        self.assertIn("c001/c001_01", got[0])
+        self.assertNotIn("would be empty", got[0])
+
+        # Cues that the edit does not use are not counted.
+        beat = models.Beat(id="b1", type="a_roll", clip="c001", in_s=2.3, out_s=4.5, subtitle_ids=["c001_02"])
+        self.assertEqual(self._lang_warnings(beat), [])
+
+    def test_english_speech_in_a_film_of_another_language(self) -> None:
+        cues = self.library[2]["c001"]
+        english = [replace(c, fi=f"Hello there, this is the {i} part of the trail", en="", lang="en")
+                   for i, c in enumerate(cues)]
+        self._with_subs({"c001": english})
+        got = self._lang_warnings(language="fi")
+        # Tagged English speech has English text (its own), so the track is not empty,
+        # but the language mismatch is reported.
+        self.assertTrue(any("English speech" in w and "film.json language is 'fi'" in w for w in got))
+        self.assertFalse(any("would be empty" in w or "no English text" in w for w in got))
+        self.assertEqual(self._lang_warnings(language="en"), [])
+        # Untagged English text in a Finnish film: a hint to tag it, and the track is empty.
+        untagged = [replace(c, lang="") for c in english]
+        self._with_subs({"c001": untagged})
+        got = self._lang_warnings(language="fi")
+        self.assertTrue(any("look like English" in w and "--language auto" in w for w in got))
+        self.assertTrue(any("would be empty" in w for w in got))
+        self.assertFalse(models.looks_english("Tämä on suomea ja se menee näin"))
+        self.assertTrue(models.looks_english("this is what they would do"))
+
+    def test_english_track_text_projection_and_srt_without_blank_cues(self) -> None:
+        subs = self.library[2]
+        cue = subs["c001"][0]
+        self.assertEqual(models.english_text(replace(cue, en="Hi"), "fi"), "Hi")
+        self.assertEqual(models.english_text(replace(cue, en="", lang="en"), "fi"), cue.fi)
+        self.assertEqual(models.english_text(replace(cue, en=""), "en"), cue.fi)
+        self.assertEqual(models.english_text(replace(cue, en="", lang="sv"), "en"), "")
+        self.assertEqual(models.english_text(replace(cue, en="", lang="sv"), "fi"), "")
+
+        plan = compiler.compile_plan(self.film, self.units, self.library, "full", save=False)
+        ass = self.root / "srt"
+
+        def write(sub_map: dict, language: str = "fi") -> tuple[Path, Path, list]:
+            subtitle_engine.project_plan_subtitles(plan, sub_map, language)
+            n = sum(len(seg.subtitles) for seg in plan.segments)
+            fi, en = subtitle_engine.write_scope_srts(plan, ass / "fi.srt", ass / "en.srt")
+            return fi, en, [n, [c for seg in plan.segments for c in seg.subtitles]]
+
+        _, en, (n, projected) = write(subs)
+        self.assertGreater(n, 1)
+        self.assertTrue(en.is_file())
+
+        # Some cues blank: the English file only has the others, numbered from 1.
+        half = {"c001": [replace(c, en="") if i % 2 == 0 else c for i, c in enumerate(subs["c001"])]}
+        fi, en, (n2, projected) = write(half)
+        blocks = [b for b in en.read_text(encoding="utf-8").strip().split("\n\n") if b.strip()]
+        self.assertEqual(len(blocks), sum(1 for c in projected if c.en))
+        self.assertEqual([b.splitlines()[0] for b in blocks], [str(i) for i in range(1, len(blocks) + 1)])
+        self.assertTrue(all(b.splitlines()[2].strip() for b in blocks))
+        self.assertEqual(len([b for b in fi.read_text(encoding="utf-8").strip().split("\n\n") if b.strip()]), n2)
+
+        # All blank: no English file, and the one from the earlier run is removed.
+        none = {"c001": [replace(c, en="") for c in subs["c001"]]}
+        fi, en, _ = write(none)
+        self.assertTrue(fi.is_file())
+        self.assertFalse(en.exists())
+        # English speech supplies its own English text.
+        spoken = {"c001": [replace(c, en="", lang="en") for c in subs["c001"]]}
+        _, en, (_, projected) = write(spoken)
+        self.assertTrue(en.is_file())
+        self.assertTrue(all(c.en for c in projected))
+
+    def test_blank_srt_is_not_muxed(self) -> None:
+        blank = self.root / "blank.srt"
+        blank.write_text("1\n00:00:01,000 --> 00:00:02,000\n\n\n2\n00:00:03,000 --> 00:00:04,000\n \n", encoding="utf-8")
+        real = self.root / "real.srt"
+        real.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+        self.assertFalse(video_engine._srt_has_text(blank))
+        self.assertTrue(video_engine._srt_has_text(real))
+
 
 if __name__ == "__main__":
     unittest.main()

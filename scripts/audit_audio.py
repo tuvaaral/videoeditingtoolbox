@@ -622,7 +622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         units = models.load_all_units(film)
         library = models.load_library()
         plan = compiler.compile_plan(film, units, library, "full", save=False)
-        subtitle_engine.project_plan_subtitles(plan, library[2])
+        subtitle_engine.project_plan_subtitles(plan, library[2], film.language)
     except Exception as exc:
         print(f"Audit FAILED (load/compile error): {exc}", file=sys.stderr)
         return 1
