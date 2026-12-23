@@ -2341,6 +2341,95 @@ class ToolboxItemTests(unittest.TestCase):
         after = models.load_subtitles_source(root / "subtitles_source.json")
         self.assertEqual([c.fi for c in after["c001"]], [c.fi for c in subs["c001"]])
 
+    # -- item 8: --language auto -------------------------------------------
+
+    def test_scan_speech_language_auto_detects_the_language_per_cue(self) -> None:
+        seg = self._seg
+        batch = [
+            seg("Tämä on suomea ja pitkähkö lause", 1, 4),
+            seg("And this part is in English", 6, 9),
+            seg("Hmm", 12, 12.6),  # Short: detection gets some audio around it.
+            seg("Tuntematon kieli jossain", 15, 18),
+        ]
+        root = self.root / "auto"
+        detect_calls: list[int] = []
+        answers = iter([("fi", 0.97), ("en", 0.91), ("fi", 0.3), ("sv", 0.88)])
+
+        class Model:
+            def __init__(self, *a, **k) -> None:
+                pass
+
+            def transcribe(self, audio, language=None, multilingual=False, **kw):
+                seen["language"], seen["multilingual"] = language, multilingual
+                return iter(batch), SimpleNamespace(language="fi")
+
+            def detect_language(self, audio=None, **kw):
+                detect_calls.append(len(audio))
+                return (*next(answers), {})
+
+        seen: dict = {}
+        raw = root / "raw"
+        (raw).mkdir(parents=True, exist_ok=True)
+        (raw / "A.mp4").write_bytes(b"stub")
+        probe_row = {"date": "20250101", "tod": "100000", "width": 1920, "height": 1080, "fps": "25/1",
+                     "color_transfer": "bt709", "is_hlg": False, "src_dur": 20.0, "has_audio": True,
+                     "encoder": "", "date_source": "name"}
+        with (
+            patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=Model)}),
+            patch.object(ingest_footage, "probe_video_file", return_value=probe_row),
+            patch.object(ingest_footage, "_extract_mono_16k", return_value=np.zeros(16000 * 20, dtype=np.float32)),
+            patch.object(paths, "TECHNICAL_JSON", root / "technical.json"),
+            patch.object(paths, "EDITORIAL_JSON", root / "editorial.json"),
+            patch.object(paths, "SUBTITLES_SOURCE_JSON", root / "subtitles_source.json"),
+            patch.object(paths, "SELECTS_JSON", root / "selects.json"),
+            patch.object(paths, "SPEECH_SCAN_JSON", root / "speech_scan.json"),
+            patch.object(paths, "DATE_OVERRIDES_JSON", root / "date_overrides.json"),
+            patch.object(paths, "CACHE_DIR", root / "cache"),
+            patch.object(paths, "ensure_dirs"),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = ingest_footage.main(["--raw-dir", str(raw), "--scan-speech", "--language", "auto"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, {"language": None, "multilingual": True})
+        cues = models.load_subtitles_source(root / "subtitles_source.json")["c001"]
+        # The unsure detection (0.3) leaves the cue in the film language.
+        self.assertEqual([c.lang for c in cues], ["fi", "en", "", "sv"])
+        self.assertEqual(len(detect_calls), 4)
+        self.assertGreaterEqual(detect_calls[2], int(16000 * 1.5))  # The short cue got context.
+        self.assertIn("languages en 1, fi 1, sv 1", out.getvalue())
+
+        # A fixed language is passed as it is and no language is recorded.
+        seen.clear()
+        answers = iter([])
+        with (
+            patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=Model)}),
+            patch.object(ingest_footage, "probe_video_file", return_value=probe_row),
+            patch.object(ingest_footage, "_extract_mono_16k", return_value=np.zeros(16000 * 20, dtype=np.float32)),
+            patch.object(paths, "TECHNICAL_JSON", root / "technical.json"),
+            patch.object(paths, "EDITORIAL_JSON", root / "editorial.json"),
+            patch.object(paths, "SUBTITLES_SOURCE_JSON", root / "subtitles2.json"),
+            patch.object(paths, "SELECTS_JSON", root / "selects.json"),
+            patch.object(paths, "SPEECH_SCAN_JSON", root / "speech_scan2.json"),
+            patch.object(paths, "CACHE_DIR", root / "cache"),
+            patch.object(paths, "ensure_dirs"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            batch[:] = batch[:1]
+            self.assertEqual(ingest_footage.main(["--raw-dir", str(raw), "--scan-speech", "--language", "fi"]), 0)
+        self.assertEqual(seen, {"language": "fi", "multilingual": False})
+        self.assertEqual([c.lang for c in models.load_subtitles_source(root / "subtitles2.json")["c001"]], [""])
+
+    def test_align_uses_the_language_the_cues_of_a_clip_agree_on(self) -> None:
+        def cue(lang: str) -> models.SourceSubtitleCue:
+            return models.SourceSubtitleCue("c1_01", 0, 1, "x", "", lang=lang)
+
+        self.assertEqual(align_source_subs.clip_language([cue("en"), cue("en")], "fi"), "en")
+        self.assertEqual(align_source_subs.clip_language([cue("en"), cue("")], "fi"), "en")
+        self.assertEqual(align_source_subs.clip_language([cue("en"), cue("sv")], "fi"), "fi")
+        self.assertEqual(align_source_subs.clip_language([cue("")], "fi"), "fi")
+
 
 if __name__ == "__main__":
     unittest.main()

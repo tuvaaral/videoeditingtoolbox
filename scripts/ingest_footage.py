@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import re
 import subprocess
@@ -290,6 +291,34 @@ def segments_to_candidates(segs: Any, clip_dur: float) -> list[speech_scan.Candi
     return out
 
 
+AUTO_LANGUAGE = "auto"
+LANG_MIN_PROB = 0.5  # A detected language below this probability is not recorded.
+LANG_CONTEXT_S = 0.5  # Detection needs some audio: very short cues get this much around them.
+LANG_MIN_S = 1.5
+
+
+def detect_candidate_languages(
+    whisper_model: Any, audio: np.ndarray, cands: Sequence[speech_scan.Candidate]
+) -> None:
+    """Set `lang` on each candidate from the audio of its own time span (16 kHz mono)."""
+    sr = 16000
+    for c in cands:
+        a, b = c.start, c.end
+        if b - a < LANG_MIN_S:
+            pad = (LANG_MIN_S - (b - a)) / 2 + LANG_CONTEXT_S
+            a, b = a - pad, b + pad
+        chunk = audio[max(0, int(a * sr)) : max(0, int(b * sr))]
+        if chunk.size < sr // 2:
+            continue
+        try:
+            lang, prob, _ = whisper_model.detect_language(audio=chunk)
+        except Exception as exc:  # Detection is a bonus: the cue stays in the film language.
+            print(f"  language detection failed ({exc}); cue left in the film language", file=sys.stderr)
+            return
+        if lang and float(prob) >= LANG_MIN_PROB:
+            c.lang = str(lang).lower()
+
+
 def candidates_to_cues(
     cid: str, kept: Sequence[speech_scan.Candidate]
 ) -> list[models.SourceSubtitleCue]:
@@ -303,6 +332,7 @@ def candidates_to_cues(
             status="draft_small",
             check=True,
             whisper_raw=c.text,
+            lang=c.lang,
         )
         for seq, c in enumerate(kept, start=1)
     ]
@@ -322,16 +352,23 @@ def _scan_clip_speech(
         audio = _extract_mono_16k(src_video, tmp_wav)
         if audio.size == 0:
             return [], []
+        auto = language == AUTO_LANGUAGE
+        extra: dict[str, Any] = {}
+        if auto and "multilingual" in inspect.signature(whisper_model.transcribe).parameters:
+            extra["multilingual"] = True  # Detect the language per 30 s window, not once.
         segs, _ = whisper_model.transcribe(
             audio,
-            language=language,
+            language=None if auto else language,
             beam_size=3,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 150},
             condition_on_previous_text=False,
             no_speech_threshold=0.75,
+            **extra,
         )
         kept, dropped = speech_scan.filter_candidates(segments_to_candidates(segs, clip_dur))
+        if auto:
+            detect_candidate_languages(whisper_model, audio, kept)
         return candidates_to_cues(cid, kept), dropped
     finally:
         if tmp_wav.exists():
@@ -389,7 +426,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--language",
         type=str,
         default="fi",
-        help="Spoken language code for --scan-speech (default: fi).",
+        help=(
+            "Spoken language code for --scan-speech (default: fi). 'auto' lets Whisper detect "
+            "the language of each cue (for mixed speech) and records it as `lang` on the cue."
+        ),
     )
     parser.add_argument(
         "--force",
@@ -621,6 +661,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 notes.append(f"{len(dropped)} dropped as likely hallucination")
             if merged.kept_removed:
                 notes.append(f"{merged.kept_removed} removed earlier, not brought back")
+            langs: dict[str, int] = {}
+            for cue in merged.cues:
+                if cue.lang:
+                    langs[cue.lang] = langs.get(cue.lang, 0) + 1
+            if langs:
+                notes.append("languages " + ", ".join(f"{k} {v}" for k, v in sorted(langs.items())))
             print(
                 f"  [{idx:3d}/{len(technical)}] {cid} ({tech.filename}): {len(merged.cues)} cue(s)"
                 + (f" ({'; '.join(notes)})" if notes else ""),

@@ -78,6 +78,7 @@ class Candidate:
     no_speech_prob: float | None = None
     compression_ratio: float | None = None
     status: str = "draft_small"
+    lang: str = ""  # Detected spoken language (--language auto); empty = not detected
 
 
 @dataclass

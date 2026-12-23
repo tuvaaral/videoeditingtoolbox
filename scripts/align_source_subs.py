@@ -87,6 +87,16 @@ def _normalize_words(
     return out
 
 
+def clip_language(cues: Sequence[models.SourceSubtitleCue], default: str) -> str:
+    """Language to align a clip in: the one its tagged cues agree on, else `default`.
+
+    `--scan-speech --language auto` tags every cue with its spoken language, so a clip
+    that is entirely in another language than film.json is aligned in that language.
+    """
+    langs = {c.lang for c in cues if c.lang}
+    return next(iter(langs)) if len(langs) == 1 else default
+
+
 def _infer_clip_prefix(cues: Sequence[models.SourceSubtitleCue], clip_id: str | None) -> str:
     if clip_id:
         return clip_id
@@ -923,7 +933,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 audio,
                 tech.src_dur,
                 existing,
-                language=language,
+                language=clip_language(existing, language),
                 base_prompt=base_prompt,
             )
         finally:

@@ -138,6 +138,15 @@ Cues with status `verified` are never dropped.
 
 A rescan is a merge. Cues that are already in the library are kept exactly as they are (edited text, status, timing). `library/speech_scan.json` is a ledger of everything earlier scans produced: a ledger cue that is no longer in `subtitles_source.json` was removed by the user or an agent, and a rescan does not bring it back. A library from before the ledger keeps its cues and gets no new ones until `--force`, which starts over. Clips with a `verified` or `aligned` cue are still not scanned again.
 
+#### Mixed speech: `--language auto`
+When the film has speech in more than one language (for example a few English lines in a Finnish film), scan with `--language auto`:
+
+```bash
+python scripts/ingest_footage.py --raw-dir /path/to/raw_footage --scan-speech --language auto
+```
+
+Whisper then detects the language per 30-second window while transcribing (`multilingual`, in faster-whisper 1.1 or newer; older versions detect once per file), and the language of every cue is detected again from the cue's own audio. It is stored as `lang` on the cue (ISO code, for example `"en"`); a detection below 0.5 probability is not stored, and the cue counts as the language in `film.json`. Cues without `lang` have always meant the film language. `align_source_subs.py` aligns a clip in the language that all its tagged cues agree on, otherwise in `film.json` `language` (or `--language`). Check the detected languages in the scan output; short cues are the least reliable.
+
 ### Phase 2 — 1 fps Visual Vetting (Critical for Quality)
 Never cut blind from filenames or Whisper transcripts alone. Generate per-day contact sheets and 1 fps HLG-tonemapped vetting strips:
 
