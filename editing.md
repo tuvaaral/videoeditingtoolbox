@@ -93,6 +93,7 @@ project/
 ├── scripts/
 │   ├── ingest_footage.py        # Scan raw clips -> library/*.json (+ optional Whisper speech scan)
 │   ├── vet_clips.py             # Contact sheets & 1 fps tonemapped vetting strips
+│   ├── check_overlap.py         # Flag beats that reuse footage from an earlier finished film
 │   ├── cut_context.py           # Per-beat image strips from before the in point to after the out point
 │   ├── choose_style.py          # Optional: choose the editing style and target from styles.json
 │   ├── review_clips.py          # Optional browser tool: watch clips and mark the sections to use
@@ -298,6 +299,16 @@ python scripts/cut_context.py --beat d1_s01_intro/b03 --after 8
 ```
 
 The strips are written to `review/cut_context/`. Raw media is only read; HLG clips are tonemapped like the vetting strips.
+
+#### Overlap with an earlier film
+Before you publish a new cut of the same trip, check that it does not repeat shots from a film you already made:
+
+```bash
+python scripts/check_overlap.py --video /path/to/earlier_film.mp4
+python scripts/check_overlap.py --video earlier.mp4 --day day2 --json review/overlap.json
+```
+
+Every beat and cutaway is cut from its source clip (with its `speed` and `crop`) and fingerprinted at 5 fps as a 32×18 grey picture, rank-normalised so that grade, tonemap and brightness do not matter. The earlier film is fingerprinted once. A shot is flagged only when **at least 4 consecutive frames** match with a similarity above **0.85** at a **steady time offset** in the earlier film (`--min-frames`, `--threshold`); one similar frame, or similar frames from scattered places, are not a match. Frames without structure (black, flat colour) match nothing. The report gives the segment, beat, clip, source range and the matching time in the earlier film. Exit code `1` means at least one shot was flagged, `2` a usage error. Fingerprints are cached in `cache/fingerprints/` (keyed by file size and modification time, so a changed video is read again). Stabilised or vertical renders of the same footage are compared as the source, so a changed `focus_x` window is not taken into account.
 
 ### Phase 7 — Whole-Film Audio Continuity Audit
 Before final mastering, run `audit_audio.py` on the preview or final MP4 to catch subtle audio rough edges automatically:

@@ -28,6 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import align_source_subs  # noqa: E402
 import audit_audio  # noqa: E402
 import build as build_cli  # noqa: E402
+import check_overlap  # noqa: E402
 import choose_style  # noqa: E402
 import cut_context  # noqa: E402
 import ingest_footage  # noqa: E402
@@ -2001,6 +2002,133 @@ class ToolboxItemTests(unittest.TestCase):
         self.assertAlmostEqual(by_id["q"].measured_db, 20 * np.log10(0.125 * 1.0 / 2**0.5), delta=0.7)
         self.assertAlmostEqual(by_id["l"].measured_db, 20 * np.log10(0.125 * 4.0 / 2**0.5), delta=0.7)
         self.assertAlmostEqual(by_id["l"].gain_db, -6.0)
+
+    # -- item 4: overlap with an earlier film ----------------------------
+
+    @staticmethod
+    def _random_frames(n: int, seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        small = rng.integers(0, 256, size=(n, 6, 9)).astype(np.float64)
+        big = np.kron(small, np.ones((1, 3, 4)))[:, :18, :32]  # Blocky, so frames are structured.
+        big += rng.normal(0, 3, size=big.shape)
+        return np.clip(big, 0, 255).reshape(n, -1)
+
+    def test_overlap_needs_a_run_of_frames_at_a_steady_offset(self) -> None:
+        film_raw = self._random_frames(120, seed=1)
+        film = check_overlap.rank_normalise(film_raw)
+
+        def run(beat_raw: np.ndarray):
+            return check_overlap.find_run(check_overlap.rank_normalise(beat_raw), film)
+
+        # Eight frames of the film with another grade (brightness and contrast): a match.
+        graded = np.clip(film_raw[40:48] * 0.6 + 30, 0, 255)
+        found = run(graded)
+        self.assertIsNotNone(found)
+        offset, first, length, mean_sim, _ = found
+        self.assertEqual(first + offset, 40)
+        self.assertEqual(length, 8)
+        self.assertGreater(mean_sim, 0.95)
+        # A beat that only starts inside the earlier film's stretch: offset is still found.
+        found = run(np.vstack([self._random_frames(3, seed=9), film_raw[70:76]]))
+        self.assertIsNotNone(found)
+        self.assertEqual((found[1] + found[0], found[2]), (70, 6))
+        # One similar frame, or three in a row, is not a match.
+        lone = self._random_frames(10, seed=5)
+        lone[4] = film_raw[10]
+        self.assertIsNone(run(lone))
+        self.assertIsNone(run(np.vstack([film_raw[20:23], self._random_frames(7, seed=6)])))
+        self.assertIsNotNone(run(np.vstack([film_raw[20:24], self._random_frames(7, seed=6)])))
+        # Frames from scattered places are not a steady offset.
+        scattered = np.vstack([film_raw[i] for i in (3, 30, 61, 90, 8, 77, 50)])
+        self.assertIsNone(run(scattered))
+        # Unrelated footage, and frames without structure (black), never match.
+        self.assertIsNone(run(self._random_frames(10, seed=77)))
+        black = np.zeros((10, check_overlap.FP_DIM))
+        self.assertIsNone(check_overlap.find_run(check_overlap.rank_normalise(black), film))
+        self.assertIsNone(check_overlap.find_run(film[:3], film))  # Shorter than the run.
+
+    def test_overlap_check_reports_shots_and_main_exit_code(self) -> None:
+        film_raw = self._random_frames(100, seed=2)
+        film = check_overlap.rank_normalise(film_raw)
+        items = check_overlap.collect_items(
+            self.units, self.library[0], self.library[1], segment="seg_d1_a"
+        )
+        self.assertTrue(items and all(i.shot_id.startswith("seg_d1_a/") for i in items))
+        self.assertTrue(any("cutaway[" in i.shot_id for i in items))
+        reused = items[0].shot_id
+        fps = {
+            i.shot_id: check_overlap.rank_normalise(
+                film_raw[10:30] * 0.8 if i.shot_id == reused else self._random_frames(20, seed=40 + n)
+            )
+            for n, i in enumerate(items)
+        }
+        matches = check_overlap.check_items(items, film, lambda it: fps[it.shot_id])
+        self.assertEqual([m.shot_id for m in matches], [reused])
+        self.assertAlmostEqual(matches[0].film_start_s, 10 / check_overlap.FP_FPS)
+        self.assertAlmostEqual(matches[0].film_end_s, 30 / check_overlap.FP_FPS)
+        text = check_overlap.format_matches(matches, len(items))
+        self.assertIn(f"FLAG {reused}", text)
+        self.assertIn("1 of", text)
+        self.assertEqual(check_overlap.format_matches([], 3).strip(), "0 of 3 shot(s) flagged.")
+
+    def test_overlap_check_usage_errors_exit_2(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(check_overlap.main(["--video", str(self.root / "missing.mp4")]), 2)
+            video = self.root / "v.mp4"
+            video.write_bytes(b"x")
+            self.assertEqual(check_overlap.main(["--video", str(video), "--threshold", "1.5"]), 2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_overlap_check_on_generated_videos_and_fingerprint_cache(self) -> None:
+        def make(name: str, src: str, extra: list[str] = ()) -> Path:
+            out = self.root / name
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", src, *extra,
+                 "-pix_fmt", "yuv420p", str(out)],
+                check=True,
+            )
+            return out
+
+        def noise(size: str) -> str:
+            # Different random picture in every frame, so no two moments look alike. (The
+            # generator's state is per picture size, so another size gives other pictures.)
+            return f"nullsrc=size={size}:rate=25,format=gray,geq=lum='255*random(1)'"
+
+        source = make("source.mp4", noise("320x180"), ["-t", "12", "-crf", "4"])
+        other = make("other.mp4", noise("322x182"), ["-t", "12", "-crf", "4"])
+        # The "earlier film": the source's seconds 2-8 re-graded, then the first 6 s of `other`.
+        earlier = self.root / "earlier.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", "2", "-t", "6", "-i", str(source),
+             "-i", str(other), "-filter_complex",
+             "[0:v]scale=480:270:flags=bilinear,eq=brightness=0.12:contrast=0.8,fps=25,setsar=1,format=yuv420p[a];"
+             "[1:v]trim=duration=6,setpts=PTS-STARTPTS,scale=480:270,fps=25,setsar=1,format=yuv420p[b];[a][b]concat=n=2:v=1:a=0",
+             "-pix_fmt", "yuv420p", str(earlier)],
+            check=True,
+        )
+        cache = self.root / "fp_cache"
+        film_fp = check_overlap.cached_video_fingerprints(earlier, cache)
+        self.assertEqual(film_fp.shape[1], check_overlap.FP_DIM)
+        self.assertEqual(len(list(cache.glob("*.npy"))), 1)
+        with patch.object(check_overlap, "fingerprint_video", side_effect=AssertionError("not cached")):
+            again = check_overlap.cached_video_fingerprints(earlier, cache)
+        np.testing.assert_allclose(again, film_fp)
+
+        def item(path: Path, a: float, b: float) -> check_overlap.Item:
+            return check_overlap.Item("s/b", "c001", str(path), a, b, 1.0, None)
+
+        def match(it: check_overlap.Item):
+            fp = check_overlap.cached_window_fingerprints(it, Path(it.rel_path), cache)
+            return check_overlap.find_run(fp, film_fp)
+
+        found = match(item(source, 3.0, 6.0))  # Inside the reused stretch (earlier film 1-4 s).
+        self.assertIsNotNone(found)
+        offset, first, length, _, _ = found
+        self.assertAlmostEqual((first + offset) / check_overlap.FP_FPS, 1.0, delta=0.4)
+        self.assertGreaterEqual(length, 10)
+        self.assertIsNone(match(item(source, 9.0, 12.0)))  # Same source, not used in it.
+        self.assertIsNone(match(item(other, 8.0, 11.0)))  # Not in the earlier film.
+        self.assertIsNotNone(match(item(other, 1.0, 4.0)))  # Its second part is.
 
 
 if __name__ == "__main__":
