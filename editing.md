@@ -311,6 +311,20 @@ What to watch for:
 - **Loud non-music action-cam B-roll (`RMS > -17 dB`):** Un-denoised handlebar/action-cam wind or road roar can sound louder than denoised speech right beside it; trim `audio_gain_db` by `-4` to `-8 dB`.
 - **Speech tails during music cues:** If an `a_roll` beat has a long silent tail after the last line, split it on a frame boundary into `a_roll` (speech) + `b_roll` (tail, with low `audio_gain_db` like `-24 dB` if noisy) so music rises right when speech ends without bringing wind noise up with it.
 
+#### Loudness per shot
+Before you render, `audit_audio.py --shot-loudness` measures the source audio of every `a_roll` and `b_roll` beat (the part that plays, at 1.0× speed from `audio_in`) and compares each shot with the median of its group (speech beats with speech beats, ambience beats with ambience beats):
+
+```bash
+python scripts/audit_audio.py --shot-loudness                 # table with suggested audio_gain_db
+python scripts/audit_audio.py --shot-loudness --deviation-db 4 --json review/shot_loudness.json
+```
+
+- The level is gated loudness in dBFS without K-weighting (an approximation of LUFS); the column `now` includes the beat's current `audio_gain_db`.
+- A shot is flagged `loud` or `quiet` when it is 6 dB (`--deviation-db`) or more from the median of the other shots. The suggested `audio_gain_db` brings it to the median, at most 6 dB (`--max-boost-db`) above its current gain, in 0.5 dB steps.
+- A shot below -50 dBFS (`--silent-db`) or without any sound is `near_silent`: it gets no suggestion and is left out of the median, so wind hiss or room tone is never boosted.
+- A group with fewer than three measurable shots is not compared. The suggestions are advice; set `audio_gain_db` by hand, then check by ear.
+- `--strict` exits 1 when a shot is flagged. Cutaway ambience (`ambience_db`) is not measured.
+
 When tweaking audio gains or music levels only, use **`--audio-only`** to re-master Stage 3 audio and losslessly remux in ~2 minutes with zero video re-encoding:
 
 ```bash

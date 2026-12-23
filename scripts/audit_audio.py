@@ -10,14 +10,19 @@ Checks performed:
   6. Rendered MP4 acoustic scan (single FFmpeg decode):
      - Non-faded cuts with |delta RMS| >= --jump-db
      - Non-music b_roll beats with mean RMS > --loud-broll-db
+
+A separate report, `--shot-loudness`, measures the source audio of every beat and suggests
+an `audio_gain_db` for shots far from the rest (see `analyze_shot_loudness`).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import subprocess
 import sys
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -32,6 +37,17 @@ from v2 import compiler, models, paths, subtitle_engine  # noqa: E402
 AUDIT_SR = 16000
 EPS = 1e-6
 RMS_FLOOR_DB = -90.0
+
+# Per-shot loudness report (--shot-loudness)
+SHOT_BLOCK_S = 0.4  # Gating block length, as in BS.1770.
+SHOT_HOP_S = 0.1
+SHOT_ABS_GATE_DB = -70.0
+SHOT_REL_GATE_DB = 10.0
+SHOT_DEVIATION_DB = 6.0  # Flag shots this far from the median of their group.
+SHOT_SILENT_DB = -50.0  # Below this the shot is near-silent: never boosted, left out of the median.
+SHOT_MAX_BOOST_DB = 6.0
+SHOT_MIN_GAIN_DB = -24.0
+SHOT_MIN_GROUP = 3  # Fewer measurable shots than this give no median to compare with.
 
 
 def _fmt_mmss(sec: float) -> str:
@@ -328,6 +344,215 @@ def audit_mp4_acoustics(
     return findings
 
 
+# ---------------------------------------------------------------------------
+# Per-shot loudness of the source audio
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ShotLoudness:
+    shot_id: str  # "segment/beat"
+    clip_id: str
+    group: str  # "speech" (a_roll) or "ambience" (b_roll): compared within the group
+    src_in: float
+    dur_s: float
+    gain_db: float  # audio_gain_db now in the edit
+    measured_db: float | None  # gated loudness of the source audio; None when silent
+    effective_db: float | None = None  # measured + gain
+    status: str = "ok"  # ok | loud | quiet | near_silent | unmeasured
+    suggested_gain_db: float | None = None
+    note: str = ""
+
+
+def gated_loudness_db(samples: np.ndarray, sr: int = AUDIT_SR) -> float | None:
+    """Gated mean-square loudness in dBFS (approximate LUFS, without K-weighting).
+
+    400 ms blocks every 100 ms; blocks below -70 dBFS are dropped, then blocks more than
+    10 dB below the mean of the rest. Returns None when nothing is above the absolute gate.
+    """
+    x = np.asarray(samples, dtype=np.float64)
+    block = max(1, int(round(SHOT_BLOCK_S * sr)))
+    hop = max(1, int(round(SHOT_HOP_S * sr)))
+    if x.size == 0:
+        return None
+    if x.size <= block:
+        energies = np.array([float(np.mean(x * x))])
+    else:
+        sq = x * x
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        starts = np.arange(0, x.size - block + 1, hop)
+        energies = (csum[starts + block] - csum[starts]) / block
+    abs_gate = 10.0 ** (SHOT_ABS_GATE_DB / 10.0)
+    kept = energies[energies > abs_gate]
+    if kept.size == 0:
+        return None
+    rel_gate = float(np.mean(kept)) * 10.0 ** (-SHOT_REL_GATE_DB / 10.0)
+    kept = kept[kept > rel_gate]
+    if kept.size == 0:
+        return None
+    return 10.0 * math.log10(float(np.mean(kept)))
+
+
+def decode_window_mono_f32(
+    path: Path, start_s: float, dur_s: float, sr: int = AUDIT_SR
+) -> np.ndarray:
+    """Decode `dur_s` seconds of a media file's audio from `start_s` as mono float32."""
+    cmd = [
+        "ffmpeg", "-v", "error", "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{dur_s:.3f}",
+        "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg audio decode failed for {path}: {err}")
+    return np.frombuffer(proc.stdout, dtype=np.float32)
+
+
+def analyze_shot_loudness(
+    shots: list[ShotLoudness],
+    *,
+    deviation_db: float = SHOT_DEVIATION_DB,
+    silent_db: float = SHOT_SILENT_DB,
+    max_boost_db: float = SHOT_MAX_BOOST_DB,
+    min_group: int = SHOT_MIN_GROUP,
+) -> list[ShotLoudness]:
+    """Fill in status and suggested gain; shots are compared within their group.
+
+    - A shot with no measurable sound, or quieter than `silent_db`, is `near_silent`: it
+      gets no suggestion and does not count towards the median, so it is never boosted.
+    - The reference is the median of the effective loudness (measured + current gain) of
+      the other measurable shots of the group.
+    - A flagged shot gets `suggested_gain_db` = reference - measured, limited to
+      `max_boost_db` above the current gain and to SHOT_MIN_GAIN_DB, in 0.5 dB steps.
+    """
+    for sh in shots:
+        if sh.measured_db is None or sh.measured_db < silent_db:
+            sh.status = "near_silent"
+            sh.suggested_gain_db = None
+            sh.effective_db = None if sh.measured_db is None else sh.measured_db + sh.gain_db
+            sh.note = "near-silent: left alone"
+            continue
+        sh.effective_db = sh.measured_db + sh.gain_db
+
+    by_group: dict[str, list[ShotLoudness]] = {}
+    for sh in shots:
+        if sh.status != "near_silent":
+            by_group.setdefault(sh.group, []).append(sh)
+
+    for group, members in by_group.items():
+        if len(members) < min_group:
+            for sh in members:
+                sh.status = "unmeasured"
+                sh.note = f"only {len(members)} measurable {group} shot(s); nothing to compare with"
+            continue
+        for sh in members:
+            others = [m.effective_db for m in members if m is not sh]
+            ref = float(np.median(others))
+            delta = sh.effective_db - ref
+            if abs(delta) < deviation_db:
+                continue
+            sh.status = "loud" if delta > 0 else "quiet"
+            wanted = ref - sh.measured_db
+            wanted = min(wanted, sh.gain_db + max_boost_db)
+            wanted = max(wanted, SHOT_MIN_GAIN_DB)
+            sh.suggested_gain_db = round(wanted * 2.0) / 2.0
+            sh.note = f"{delta:+.1f} dB from the {group} median ({ref:.1f} dB)"
+            if sh.suggested_gain_db == round(sh.gain_db * 2.0) / 2.0:
+                sh.suggested_gain_db = None
+                sh.note += "; boost limit reached, no change possible"
+    return shots
+
+
+def collect_shot_loudness(
+    units: list[models.UnitTimeline],
+    technical: dict[str, models.TechnicalClip],
+    raw_media_root: str | None = None,
+) -> list[ShotLoudness]:
+    """Measure the source audio of every a_roll and b_roll beat that has sound in the edit."""
+    shots: list[ShotLoudness] = []
+    for unit in units:
+        for seg in unit.segments:
+            for beat in seg.beats:
+                if beat.type not in ("a_roll", "b_roll") or not beat.clip:
+                    continue
+                if beat.audio_gain_db is None or beat.in_s is None or beat.out_s is None:
+                    continue
+                tech = technical.get(beat.clip)
+                if tech is None or beat.speed <= 0:
+                    continue
+                dur = (beat.out_s - beat.in_s) / beat.speed  # Audio always plays at 1.0x.
+                start = beat.audio_in if beat.audio_in is not None else beat.in_s
+                dur = min(dur, max(0.0, tech.src_dur - start))
+                src = paths.resolve_media_path(tech.rel_path, raw_media_root=raw_media_root)
+                measured: float | None = None
+                if src.is_file() and dur > 0.05:
+                    measured = gated_loudness_db(decode_window_mono_f32(src, start, dur))
+                shots.append(
+                    ShotLoudness(
+                        shot_id=f"{seg.id}/{beat.id}",
+                        clip_id=beat.clip,
+                        group="speech" if beat.type == "a_roll" else "ambience",
+                        src_in=start,
+                        dur_s=dur,
+                        gain_db=float(beat.audio_gain_db),
+                        measured_db=measured,
+                    )
+                )
+    return shots
+
+
+def format_shot_loudness(shots: list[ShotLoudness]) -> str:
+    lines = [
+        f"{'shot':<34} {'clip':<6} {'group':<9} {'src_in':>7} {'dur':>6} "
+        f"{'level':>7} {'gain':>6} {'now':>7}  status",
+    ]
+    for sh in shots:
+        level = "silent" if sh.measured_db is None else f"{sh.measured_db:.1f}"
+        now = "" if sh.effective_db is None else f"{sh.effective_db:.1f}"
+        tail = sh.status
+        if sh.suggested_gain_db is not None:
+            tail += f"  -> audio_gain_db {sh.suggested_gain_db:+.1f}"
+        if sh.note:
+            tail += f"  ({sh.note})"
+        lines.append(
+            f"{sh.shot_id:<34} {sh.clip_id:<6} {sh.group:<9} {sh.src_in:>7.2f} {sh.dur_s:>6.2f} "
+            f"{level:>7} {sh.gain_db:>+6.1f} {now:>7}  {tail}"
+        )
+    flagged = [s for s in shots if s.status in ("loud", "quiet")]
+    lines.append("")
+    lines.append(
+        f"{len(shots)} shot(s), {len(flagged)} far from the rest, "
+        f"{sum(s.status == 'near_silent' for s in shots)} near-silent (never boosted). "
+        "Levels are gated loudness in dBFS (no K-weighting); 'now' includes audio_gain_db."
+    )
+    return "\n".join(lines)
+
+
+def run_shot_loudness(args: argparse.Namespace) -> int:
+    try:
+        film = models.load_film()
+        paths.RAW_MEDIA_ROOT = paths.resolve_raw_media_root(film.raw_media_root)
+        units = models.load_all_units(film)
+        technical = models.load_technical()
+        shots = collect_shot_loudness(units, technical, film.raw_media_root)
+    except Exception as exc:
+        print(f"Shot loudness FAILED: {exc}", file=sys.stderr)
+        return 1
+    analyze_shot_loudness(
+        shots,
+        deviation_db=args.deviation_db,
+        silent_db=args.silent_db,
+        max_boost_db=args.max_boost_db,
+    )
+    print(format_shot_loudness(shots))
+    if args.json is not None:
+        args.json.write_text(
+            json.dumps([asdict(s) for s in shots], indent=2) + "\n", encoding="utf-8"
+        )
+    flagged = any(s.status in ("loud", "quiet") for s in shots)
+    return 1 if (args.strict and flagged) else 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Audit timeline continuity (cutaways, J/L-cuts, speech) and rendered MP4 acoustics."
@@ -356,9 +581,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Flag non-music b_roll beats with mean RMS > this dBFS threshold (default: -18.0).",
     )
     parser.add_argument(
+        "--shot-loudness",
+        action="store_true",
+        help="Report the source loudness of every beat with a suggested audio_gain_db, "
+        "and flag shots far from the rest (needs the raw media; no render needed).",
+    )
+    parser.add_argument(
+        "--deviation-db", type=float, default=SHOT_DEVIATION_DB,
+        help=f"--shot-loudness: flag shots this far from the group median (default: {SHOT_DEVIATION_DB}).",
+    )
+    parser.add_argument(
+        "--silent-db", type=float, default=SHOT_SILENT_DB,
+        help=f"--shot-loudness: shots below this level are near-silent and never boosted (default: {SHOT_SILENT_DB}).",
+    )
+    parser.add_argument(
+        "--max-boost-db", type=float, default=SHOT_MAX_BOOST_DB,
+        help=f"--shot-loudness: largest boost suggested (default: {SHOT_MAX_BOOST_DB}).",
+    )
+    parser.add_argument(
+        "--json", type=Path, default=None, help="--shot-loudness: also write the results as JSON."
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit with code 1 if any audit finding is reported.",
+        help="Exit with code 1 if any audit finding (or, with --shot-loudness, any flagged shot) is reported.",
     )
     return parser
 
@@ -366,6 +612,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.shot_loudness:
+        return run_shot_loudness(args)
 
     try:
         film = models.load_film()

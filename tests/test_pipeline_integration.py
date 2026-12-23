@@ -1931,6 +1931,77 @@ class ToolboxItemTests(unittest.TestCase):
         )
         self.assertTrue(out.is_file() and out.stat().st_size > 1000)
 
+    # -- item 3: loudness per shot ---------------------------------------
+
+    def test_gated_loudness_ignores_silence_and_measures_a_tone(self) -> None:
+        sr = audit_audio.AUDIT_SR
+        t = np.arange(sr * 3) / sr
+        tone = (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)  # RMS -23.0 dB
+        self.assertAlmostEqual(audit_audio.gated_loudness_db(tone), -23.01, places=1)
+        # Half silence does not pull the gated level down.
+        padded = np.concatenate([tone, np.zeros(sr * 3, dtype=np.float32)])
+        self.assertAlmostEqual(audit_audio.gated_loudness_db(padded), -23.01, delta=0.5)
+        self.assertIsNone(audit_audio.gated_loudness_db(np.zeros(sr, dtype=np.float32)))
+        self.assertIsNone(audit_audio.gated_loudness_db(np.zeros(0, dtype=np.float32)))
+        short = tone[: sr // 10]  # Shorter than one block still gives a value.
+        self.assertIsNotNone(audit_audio.gated_loudness_db(short))
+
+    def test_shot_loudness_flags_outliers_and_never_boosts_near_silence(self) -> None:
+        def shot(i: int, level: float | None, gain: float = 0.0, group: str = "ambience"):
+            return audit_audio.ShotLoudness(f"s/b{i}", "c001", group, 0.0, 4.0, gain, level)
+
+        shots = [
+            shot(1, -26.0), shot(2, -25.0), shot(3, -27.0), shot(4, -26.5),
+            shot(5, -12.0),  # far too loud
+            shot(6, -42.0),  # far too quiet, still real sound
+            shot(7, -61.0),  # near-silent
+            shot(8, None),  # digital silence
+            shot(9, -15.0, gain=-11.0),  # loud source, already trimmed: fine
+            shot(10, -20.0, group="speech"),  # a group of one: nothing to compare with
+        ]
+        audit_audio.analyze_shot_loudness(shots)
+        by_id = {s.shot_id: s for s in shots}
+        self.assertEqual(by_id["s/b1"].status, "ok")
+        self.assertEqual(by_id["s/b9"].status, "ok")
+        loud = by_id["s/b5"]
+        self.assertEqual(loud.status, "loud")
+        self.assertLess(loud.suggested_gain_db, -10.0)
+        self.assertAlmostEqual(loud.measured_db + loud.suggested_gain_db, -26.0, delta=1.5)
+        quiet = by_id["s/b6"]
+        self.assertEqual(quiet.status, "quiet")
+        self.assertEqual(quiet.suggested_gain_db, audit_audio.SHOT_MAX_BOOST_DB)  # Boost limit.
+        for sid in ("s/b7", "s/b8"):
+            self.assertEqual(by_id[sid].status, "near_silent")
+            self.assertIsNone(by_id[sid].suggested_gain_db)
+        self.assertEqual(by_id["s/b10"].status, "unmeasured")
+        self.assertIsNone(by_id["s/b10"].suggested_gain_db)
+        text = audit_audio.format_shot_loudness(shots)
+        self.assertIn("audio_gain_db -", text)
+        self.assertIn("near-silent", text)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_shot_loudness_measures_generated_clips(self) -> None:
+        footage = self.root / "footage"
+        for name, amp in (("c002_broll.mp4", 1.0), ("c004_broll.mp4", 4.0)):  # sine amplitude is 0.125 * volume
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=6",
+                 "-f", "lavfi", "-i", f"sine=frequency=300:duration=6,volume={amp}",
+                 "-shortest", "-pix_fmt", "yuv420p", str(footage / name)],
+                check=True,
+            )
+        units = [
+            _one_segment_unit(
+                models.Beat(id="q", type="b_roll", clip="c002", in_s=1.0, out_s=4.0),
+                models.Beat(id="l", type="b_roll", clip="c004", in_s=1.0, out_s=4.0, audio_gain_db=-6.0),
+            )
+        ]
+        with patch.object(paths, "RAW_MEDIA_ROOT", footage):
+            shots = audit_audio.collect_shot_loudness(units, self.library[0])
+        by_id = {s.shot_id.split("/")[1]: s for s in shots}
+        self.assertAlmostEqual(by_id["q"].measured_db, 20 * np.log10(0.125 * 1.0 / 2**0.5), delta=0.7)
+        self.assertAlmostEqual(by_id["l"].measured_db, 20 * np.log10(0.125 * 4.0 / 2**0.5), delta=0.7)
+        self.assertAlmostEqual(by_id["l"].gain_db, -6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
