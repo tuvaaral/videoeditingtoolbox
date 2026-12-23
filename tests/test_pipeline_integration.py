@@ -16,6 +16,7 @@ import unittest
 from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -42,6 +43,7 @@ from v2 import (  # noqa: E402
     media,
     models,
     paths,
+    speech_scan,
     storyboard,
     styles,
     subtitle_engine,
@@ -2129,6 +2131,215 @@ class ToolboxItemTests(unittest.TestCase):
         self.assertIsNone(match(item(source, 9.0, 12.0)))  # Same source, not used in it.
         self.assertIsNone(match(item(other, 8.0, 11.0)))  # Not in the earlier film.
         self.assertIsNotNone(match(item(other, 1.0, 4.0)))  # Its second part is.
+
+    # -- item 5: Whisper hallucination filter and rescan ----------------
+
+    @staticmethod
+    def _cand(text: str, start: float = 1.0, end: float = 3.0, **kw) -> speech_scan.Candidate:
+        return speech_scan.Candidate(start, end, text, **kw)
+
+    def test_hallucination_filter_rules(self) -> None:
+        c = self._cand
+        why = lambda cand: speech_scan.classify(cand)  # noqa: E731
+        self.assertIn("stock phrase", why(c("Thank you for watching!")))
+        self.assertIn("stock phrase", why(c("Kiitos kun katsoit.")))
+        self.assertIn("stock phrase", why(c("Subtitles by the Amara.org community")))
+        # A real sentence that merely contains a stock phrase stays.
+        self.assertIsNone(why(c("Okay so that was the whole trail, and thank you for watching all of this with me today", 1.0, 9.0)))
+        self.assertIn("speech probability", why(c("Jotain", no_speech_prob=0.93)))
+        self.assertIn("speech probability", why(c("Jotain", no_speech_prob=0.7, avg_logprob=-1.3)))
+        self.assertIsNone(why(c("Jotain", no_speech_prob=0.7, avg_logprob=-0.4)))
+        self.assertIn("unsure", why(c("Jotain", avg_logprob=-1.9)))
+        self.assertIn("repetitive", why(c("ja ja ja ja ja ja ja ja ja ja")))
+        self.assertIn("repetitive", why(c("Normaalin näköinen", compression_ratio=3.1)))
+        self.assertIn("too much text", why(c("Tämä lause on aivan liian pitkä yhdelle sekunnille puhuttavaksi", 1.0, 2.0)))
+        long_text = "Tämä on pitkä teksti jota kukaan ei sanonut " * 3
+        self.assertIn("long text in noise", why(c(long_text, 1.0, 12.0, no_speech_prob=0.55)))
+        self.assertIsNone(why(c(long_text, 1.0, 12.0, no_speech_prob=0.1, avg_logprob=-0.3)))
+        self.assertEqual(why(c("   ")), "empty text")
+        # Verified cues are never dropped, whatever they look like.
+        self.assertIsNone(why(c("Thank you for watching", status="verified", no_speech_prob=0.99)))
+
+    def test_hallucination_filter_repeated_text_and_reporting(self) -> None:
+        cands = [self._cand(t, i * 3.0, i * 3.0 + 2.0) for i, t in enumerate(
+            ["Hyvä lause.", "Samaa tekstiä", "samaa tekstiä!", "Samaa tekstiä", "Samaa tekstiä", "Loppu lause"]
+        )]
+        kept, dropped = speech_scan.filter_candidates(cands)
+        self.assertEqual([k.text for k in kept], ["Hyvä lause.", "Samaa tekstiä", "samaa tekstiä!", "Loppu lause"])
+        self.assertEqual(len(dropped), 2)
+        self.assertTrue(all("repeated text" in d.reason for d in dropped))
+        self.assertEqual(dropped[0].text, "Samaa tekstiä")
+        # In the library: verified cues are untouched, drafts are cleaned.
+        cues = [
+            models.SourceSubtitleCue("c1_01", 0, 2, "Thanks for watching", "", "verified"),
+            models.SourceSubtitleCue("c1_02", 3, 5, "Thanks for watching", "", "draft_small"),
+            models.SourceSubtitleCue("c1_03", 6, 9, "Oikea lause tässä", "", "draft_small"),
+        ]
+        kept_cues, dropped = speech_scan.drop_hallucinated_cues(cues)
+        self.assertEqual([c.cue_id for c in kept_cues], ["c1_01", "c1_03"])
+        self.assertEqual(len(dropped), 1)
+
+    def test_rescan_merge_keeps_edits_and_does_not_restore_removed_cues(self) -> None:
+        def cue(n: int, a: float, b: float, text: str = "teksti") -> models.SourceSubtitleCue:
+            return models.SourceSubtitleCue(f"c1_{n:02d}", a, b, text, "", "draft_small", True, text)
+
+        first = [cue(1, 1, 3), cue(2, 5, 7)]
+        res = speech_scan.merge_rescan("c1", [], None, first)
+        self.assertEqual((len(res.cues), res.added, len(res.ledger)), (2, 2, 2))
+        # The user edits cue 1 and removes cue 2; the scan finds both again plus a new one.
+        existing = [replace(res.cues[0], fi="Muokattu", status="verified")]
+        rescan = [cue(1, 1.1, 3.2), cue(2, 5.1, 7.0), cue(3, 9, 11)]
+        res2 = speech_scan.merge_rescan("c1", existing, res.ledger, rescan)
+        self.assertEqual([(c.cue_id, c.fi) for c in res2.cues], [("c1_01", "Muokattu"), ("c1_03", "teksti")])
+        self.assertEqual((res2.added, res2.kept_removed, res2.already_there), (1, 1, 1))
+        # A third scan with the same result changes nothing.
+        res3 = speech_scan.merge_rescan("c1", res2.cues, res2.ledger, rescan)
+        self.assertEqual((res3.added, [c.cue_id for c in res3.cues]), (0, ["c1_01", "c1_03"]))
+        # Everything removed: the ledger still stops all of it from returning.
+        res4 = speech_scan.merge_rescan("c1", [], res3.ledger, rescan)
+        self.assertEqual((res4.cues, res4.kept_removed), ([], 3))
+        # A library from before the ledger: existing cues stay, nothing is added.
+        res5 = speech_scan.merge_rescan("c1", [cue(1, 1, 3)], None, rescan)
+        self.assertEqual((res5.added, len(res5.cues)), (0, 1))
+        # A colliding id gets the next free number.
+        res6 = speech_scan.merge_rescan("c1", [cue(1, 20, 22)], [], [cue(1, 1, 3)])
+        self.assertEqual([c.cue_id for c in res6.cues], ["c1_02", "c1_01"])
+
+    def test_cue_lang_ledger_and_date_override_files_round_trip(self) -> None:
+        subs = {
+            "c001": [
+                models.SourceSubtitleCue("c001_01", 1.0, 2.0, "Hello", "", "draft_small", lang="en"),
+                models.SourceSubtitleCue("c001_02", 3.0, 4.0, "Moi", "Hi", "verified"),
+            ]
+        }
+        path = self.root / "subs.json"
+        models.save_subtitles_source(subs, path)
+        raw = json.loads(path.read_text())
+        self.assertEqual(raw["clips"]["c001"][0]["lang"], "en")
+        self.assertNotIn("lang", raw["clips"]["c001"][1])  # Old libraries stay byte-identical.
+        self.assertEqual(models.load_subtitles_source(path), subs)
+
+        ledger = {"c001": [models.ScannedCue(1.0, 2.0, "Hello")]}
+        lp = self.root / "speech_scan.json"
+        models.save_speech_scan(ledger, lp)
+        self.assertEqual(models.load_speech_scan(lp), ledger)
+        self.assertEqual(models.load_speech_scan(self.root / "none.json"), {})
+
+        ov = {"Cam/A.mp4": models.DateOverride("20250102", "093000", "user")}
+        op = self.root / "date_overrides.json"
+        models.save_date_overrides(ov, op)
+        self.assertEqual(models.load_date_overrides(op), {"cam/a.mp4": ov["Cam/A.mp4"]})
+        self.assertEqual(models.load_date_overrides(self.root / "none.json"), {})
+        op.write_text('{"schema_version": 1, "clips": {"a.mp4": {"date": "2025-01-02"}}}')
+        with self.assertRaises(ValueError):
+            models.load_date_overrides(op)
+        op.write_text('{"schema_version": 1, "clips": {"a.mp4": {"date": "20250132"}}}')
+        with self.assertRaises(ValueError):
+            models.load_date_overrides(op)
+
+    def _scan(
+        self,
+        root: Path,
+        batches: list[list[SimpleNamespace]],
+        *extra: str,
+        files: dict[str, tuple[str, str]] | None = None,
+    ) -> int:
+        """Run ingest --scan-speech over stub files with a scripted fake Whisper."""
+        raw = root / "raw"
+        files = files or {"A.mp4": ("20250101", "100000")}
+        for rel in files:
+            (raw / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raw / rel).write_bytes(b"stub")
+
+        def probe(path: Path) -> dict:
+            date, tod = files[path.relative_to(raw).as_posix()]
+            return {"date": date, "tod": tod, "width": 1920, "height": 1080, "fps": "25/1",
+                    "color_transfer": "bt709", "is_hlg": False, "src_dur": 20.0,
+                    "has_audio": True, "encoder": "", "date_source": "name"}
+
+        calls: list[dict] = []
+
+        class FakeModel:
+            def __init__(self, *a, **k) -> None:
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                calls.append(kwargs)
+                return iter(batches[min(len(calls_done), len(batches) - 1)]), SimpleNamespace(language="fi")
+
+        calls_done: list[int] = []
+        fake_module = SimpleNamespace(WhisperModel=FakeModel)
+        with (
+            patch.dict(sys.modules, {"faster_whisper": fake_module}),
+            patch.object(ingest_footage, "probe_video_file", side_effect=probe),
+            patch.object(ingest_footage, "_extract_mono_16k", return_value=np.zeros(16000, dtype=np.float32)),
+            patch.object(paths, "TECHNICAL_JSON", root / "technical.json"),
+            patch.object(paths, "EDITORIAL_JSON", root / "editorial.json"),
+            patch.object(paths, "SUBTITLES_SOURCE_JSON", root / "subtitles_source.json"),
+            patch.object(paths, "SELECTS_JSON", root / "selects.json"),
+            patch.object(paths, "SPEECH_SCAN_JSON", root / "speech_scan.json"),
+            patch.object(paths, "DATE_OVERRIDES_JSON", root / "date_overrides.json"),
+            patch.object(paths, "CACHE_DIR", root / "cache"),
+            patch.object(paths, "ensure_dirs"),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = ingest_footage.main(["--raw-dir", str(raw), "--scan-speech", *extra])
+        self._scan_out = out.getvalue()
+        self._scan_calls = calls
+        calls_done.append(1)
+        return code
+
+    @staticmethod
+    def _seg(text: str, a: float, b: float, **kw) -> SimpleNamespace:
+        base = dict(avg_logprob=-0.3, no_speech_prob=0.05, compression_ratio=1.2)
+        return SimpleNamespace(text=text, start=a, end=b, **{**base, **kw})
+
+    def test_scan_speech_filters_reports_and_keeps_removed_cues_removed(self) -> None:
+        seg = self._seg
+        round1 = [
+            seg("Tämä on ensimmäinen lause", 1, 3),
+            seg("Kiitos kun katsoit!", 4, 6),
+            seg("no no no no no no no no no", 7, 9),
+            seg("Toinen oikea lause", 10, 12),
+        ]
+        round2 = round1 + [seg("Kolmas lause löytyi nyt", 14, 16)]
+        root = self.root / "ing"
+        self.assertEqual(self._scan(root, [round1]), 0)
+        subs = models.load_subtitles_source(root / "subtitles_source.json")
+        self.assertEqual([c.fi for c in subs["c001"]], ["Tämä on ensimmäinen lause", "Toinen oikea lause"])
+        self.assertIn("Hallucination filter dropped 2", self._scan_out)
+        self.assertIn("stock phrase", self._scan_out)
+        dropped = json.loads((root / "cache" / "speech_scan_dropped.json").read_text())
+        self.assertEqual(len(dropped["c001"]), 2)
+        self.assertEqual(len(models.load_speech_scan(root / "speech_scan.json")["c001"]), 2)
+        self.assertTrue(models.load_technical(root / "technical.json")["c001"].has_speech_raw)
+
+        # An agent removes the second cue and corrects the first; a rescan keeps both as they are.
+        subs["c001"] = [replace(subs["c001"][0], fi="Korjattu lause")]
+        models.save_subtitles_source(subs, root / "subtitles_source.json")
+        self.assertEqual(self._scan(root, [round2]), 0)
+        subs = models.load_subtitles_source(root / "subtitles_source.json")
+        self.assertEqual([c.fi for c in subs["c001"]], ["Korjattu lause", "Kolmas lause löytyi nyt"])
+        self.assertIn("1 removed earlier, not brought back", self._scan_out)
+
+        # Removing every cue leaves a clip without speech, and it stays that way.
+        models.save_subtitles_source({}, root / "subtitles_source.json")
+        self.assertEqual(self._scan(root, [round2]), 0)
+        self.assertEqual(models.load_subtitles_source(root / "subtitles_source.json"), {})
+        self.assertFalse(models.load_technical(root / "technical.json")["c001"].has_speech_raw)
+
+        # --force starts over: everything the scan finds is back.
+        self.assertEqual(self._scan(root, [round2], "--force"), 0)
+        subs = models.load_subtitles_source(root / "subtitles_source.json")
+        self.assertEqual(len(subs["c001"]), 3)
+
+        # A clip with a verified cue is not scanned again at all.
+        subs["c001"][0] = replace(subs["c001"][0], status="verified")
+        models.save_subtitles_source(subs, root / "subtitles_source.json")
+        self.assertEqual(self._scan(root, [[seg("Aivan muuta", 1, 3)]]), 0)
+        after = models.load_subtitles_source(root / "subtitles_source.json")
+        self.assertEqual([c.fi for c in after["c001"]], [c.fi for c in subs["c001"]])
 
 
 if __name__ == "__main__":

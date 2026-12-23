@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -141,6 +142,25 @@ class SourceSubtitleCue:
     status: str = "draft_small"
     check: bool = False
     whisper_raw: str = ""
+    lang: str = ""  # Spoken language of the cue (ISO 639-1); empty means film.json `language`.
+
+
+@dataclass
+class ScannedCue:
+    """A cue that a speech scan produced, kept in library/speech_scan.json (the scan ledger)."""
+
+    src_in: float
+    src_out: float
+    text: str = ""
+
+
+@dataclass
+class DateOverride:
+    """A recording time given by hand for a clip (library/date_overrides.json)."""
+
+    date: str  # YYYYMMDD
+    tod: str = ""  # HHMMSS; empty keeps the clip's own time of day
+    how: str = "user"
 
 
 # ---------------------------------------------------------------------------
@@ -765,11 +785,12 @@ def _sub_cue_from_dict(d: dict[str, Any], path: Path, ctx: str) -> SourceSubtitl
         status=str(d["status"]),
         check=bool(d.get("check", False)),
         whisper_raw=_opt_str(d, "whisper_raw", ""),
+        lang=_opt_str(d, "lang", ""),
     )
 
 
 def _sub_cue_to_dict(c: SourceSubtitleCue) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "cue_id": c.cue_id,
         "src_in": c.src_in,
         "src_out": c.src_out,
@@ -779,6 +800,9 @@ def _sub_cue_to_dict(c: SourceSubtitleCue) -> dict[str, Any]:
         "check": c.check,
         "whisper_raw": c.whisper_raw,
     }
+    if c.lang:  # Absent in libraries that never used it, so they stay byte-identical.
+        out["lang"] = c.lang
+    return out
 
 
 def load_technical(path: Path | str | None = None) -> dict[str, TechnicalClip]:
@@ -912,6 +936,110 @@ def save_selects(
     # Written on every mark, so an interrupted write must not damage the file.
     tmp = _write_json(target.with_suffix(".json.tmp"), payload)
     return tmp.replace(target)
+
+
+def load_speech_scan(path: Path | str | None = None) -> dict[str, list[ScannedCue]]:
+    """Load the scan ledger; an absent file means that no scan has been recorded."""
+    target = Path(path) if path is not None else paths.SPEECH_SCAN_JSON
+    if not target.is_file():
+        return {}
+    target, data = _read_json(target)
+    _check_schema_version(data, target)
+    _require_keys(data, ("clips",), target)
+    clips_raw = data["clips"]
+    if not isinstance(clips_raw, dict):
+        raise ValueError(f"{target}: 'clips' must be an object")
+    out: dict[str, list[ScannedCue]] = {}
+    for cid, raw in clips_raw.items():
+        items = _require_list(raw, f"clips[{cid!r}]", target)
+        cues = []
+        for idx, item in enumerate(items):
+            _require_keys(item, ("src_in", "src_out"), target, f"clips[{cid!r}][{idx}]", non_null=True)
+            cues.append(
+                ScannedCue(
+                    src_in=float(item["src_in"]),
+                    src_out=float(item["src_out"]),
+                    text=_opt_str(item, "text", ""),
+                )
+            )
+        out[str(cid)] = cues
+    return out
+
+
+def save_speech_scan(
+    clips: dict[str, list[ScannedCue]], path: Path | str | None = None
+) -> Path:
+    target = Path(path) if path is not None else paths.SPEECH_SCAN_JSON
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "clips": {
+            cid: [
+                {"src_in": c.src_in, "src_out": c.src_out, "text": c.text}
+                for c in clips[cid]
+            ]
+            for cid in sorted(clips)
+        },
+    }
+    return _write_json(target, payload)
+
+
+def load_date_overrides(path: Path | str | None = None) -> dict[str, DateOverride]:
+    """Load library/date_overrides.json, keyed by lower-cased `rel_path`.
+
+    An absent file means no overrides. Ingest only reads this file, so it survives
+    every re-ingest.
+    """
+    target = Path(path) if path is not None else paths.DATE_OVERRIDES_JSON
+    if not target.is_file():
+        return {}
+    target, data = _read_json(target)
+    _check_schema_version(data, target)
+    _require_keys(data, ("clips",), target)
+    clips_raw = data["clips"]
+    if not isinstance(clips_raw, dict):
+        raise ValueError(f"{target}: 'clips' must be an object")
+    out: dict[str, DateOverride] = {}
+    for rel, raw in clips_raw.items():
+        ctx = f"clips[{rel!r}]"
+        _require_keys(raw, ("date",), target, ctx, non_null=True)
+        date = str(raw["date"])
+        tod = _opt_str(raw, "tod", "")
+        if not re.fullmatch(r"\d{8}", date) or not _valid_date(date):
+            raise ValueError(f"{target}: {ctx}: 'date' must be a real date as YYYYMMDD, got {date!r}")
+        if tod and not (re.fullmatch(r"\d{6}", tod) and _valid_tod(tod)):
+            raise ValueError(f"{target}: {ctx}: 'tod' must be HHMMSS, got {tod!r}")
+        out[_norm_rel(str(rel))] = DateOverride(date=date, tod=tod, how=_opt_str(raw, "how", "user"))
+    return out
+
+
+def save_date_overrides(
+    overrides: dict[str, DateOverride], path: Path | str | None = None
+) -> Path:
+    target = Path(path) if path is not None else paths.DATE_OVERRIDES_JSON
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "clips": {
+            rel: {k: v for k, v in (("date", o.date), ("tod", o.tod), ("how", o.how)) if v}
+            for rel, o in sorted(overrides.items())
+        },
+    }
+    return _write_json(target, payload)
+
+
+def _norm_rel(rel: str) -> str:
+    return rel.replace("\\", "/").lower()
+
+
+def _valid_date(date: str) -> bool:
+    try:
+        datetime.strptime(date, "%Y%m%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_tod(tod: str) -> bool:
+    return int(tod[:2]) <= 23 and int(tod[2:4]) <= 59 and int(tod[4:]) <= 59
 
 
 def load_library(

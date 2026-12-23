@@ -98,6 +98,7 @@ def _coerce_source_cue(raw: SourceSubtitleCue | dict[str, Any]) -> SourceSubtitl
         status=str(raw.get("status", "draft_small")),
         check=bool(raw.get("check", False)),
         whisper_raw=str(raw.get("whisper_raw", "") or ""),
+        lang=str(raw.get("lang", "") or ""),
     )
 
 

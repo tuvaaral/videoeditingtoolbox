@@ -142,6 +142,8 @@ TECHNICAL_JSON = LIBRARY_DIR / "technical.json"
 EDITORIAL_JSON = LIBRARY_DIR / "editorial.json"
 SUBTITLES_SOURCE_JSON = LIBRARY_DIR / "subtitles_source.json"
 SELECTS_JSON = LIBRARY_DIR / "selects.json"
+SPEECH_SCAN_JSON = LIBRARY_DIR / "speech_scan.json"
+DATE_OVERRIDES_JSON = LIBRARY_DIR / "date_overrides.json"
 
 DAYS_DIR = PROJECT_DIR / "days"
 FILM_JSON = PROJECT_DIR / "film.json"

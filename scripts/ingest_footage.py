@@ -27,7 +27,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from v2 import models, paths  # noqa: E402
+from v2 import models, paths, speech_scan  # noqa: E402
 
 VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv"})
 
@@ -266,6 +266,48 @@ def _extract_mono_16k(src_video: Path, tmp_wav: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def segments_to_candidates(segs: Any, clip_dur: float) -> list[speech_scan.Candidate]:
+    """Whisper segments (faster-whisper objects) as filter candidates; too short ones go."""
+    out: list[speech_scan.Candidate] = []
+    for seg in segs:
+        text = str(seg.text or "").strip()
+        if not text:
+            continue
+        s_in = round(max(0.0, float(seg.start)), 3)
+        s_out = round(min(clip_dur, float(seg.end)), 3)
+        if s_out - s_in < 0.25:
+            continue
+        out.append(
+            speech_scan.Candidate(
+                start=s_in,
+                end=s_out,
+                text=text,
+                avg_logprob=getattr(seg, "avg_logprob", None),
+                no_speech_prob=getattr(seg, "no_speech_prob", None),
+                compression_ratio=getattr(seg, "compression_ratio", None),
+            )
+        )
+    return out
+
+
+def candidates_to_cues(
+    cid: str, kept: Sequence[speech_scan.Candidate]
+) -> list[models.SourceSubtitleCue]:
+    return [
+        models.SourceSubtitleCue(
+            cue_id=f"{cid}_{seq:02d}",
+            src_in=c.start,
+            src_out=c.end,
+            fi=c.text,
+            en="",
+            status="draft_small",
+            check=True,
+            whisper_raw=c.text,
+        )
+        for seq, c in enumerate(kept, start=1)
+    ]
+
+
 def _scan_clip_speech(
     whisper_model: Any,
     src_video: Path,
@@ -273,13 +315,13 @@ def _scan_clip_speech(
     clip_dur: float,
     language: str,
     tmp_wav: Path,
-) -> list[models.SourceSubtitleCue]:
+) -> tuple[list[models.SourceSubtitleCue], list[speech_scan.Dropped]]:
+    """Scan one clip. Returns the cues that passed the hallucination filter and the dropped ones."""
     audio: np.ndarray | None = None
-    cues: list[models.SourceSubtitleCue] = []
     try:
         audio = _extract_mono_16k(src_video, tmp_wav)
         if audio.size == 0:
-            return []
+            return [], []
         segs, _ = whisper_model.transcribe(
             audio,
             language=language,
@@ -289,37 +331,37 @@ def _scan_clip_speech(
             condition_on_previous_text=False,
             no_speech_threshold=0.75,
         )
-        seq = 1
-        for seg in segs:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.85:
-                continue
-            text = str(seg.text or "").strip()
-            if not text:
-                continue
-            s_in = round(max(0.0, float(seg.start)), 3)
-            s_out = round(min(clip_dur, float(seg.end)), 3)
-            if s_out - s_in < 0.25:
-                continue
-            cues.append(
-                models.SourceSubtitleCue(
-                    cue_id=f"{cid}_{seq:02d}",
-                    src_in=s_in,
-                    src_out=s_out,
-                    fi=text,
-                    en="",
-                    status="draft_small",
-                    check=True,
-                    whisper_raw=text,
-                )
-            )
-            seq += 1
-        return cues
+        kept, dropped = speech_scan.filter_candidates(segments_to_candidates(segs, clip_dur))
+        return candidates_to_cues(cid, kept), dropped
     finally:
         if tmp_wav.exists():
             tmp_wav.unlink()
         if audio is not None:
             del audio
         gc.collect()
+
+
+def _report_dropped(all_dropped: dict[str, list[speech_scan.Dropped]]) -> None:
+    """Print what the hallucination filter dropped and keep the list in cache/."""
+    total = sum(len(v) for v in all_dropped.values())
+    if not total:
+        return
+    print(f"Hallucination filter dropped {total} segment(s):")
+    for cid, items in all_dropped.items():
+        for d in items:
+            print(f"  {cid} [{d.start:.2f}s, {d.end:.2f}s] {d.text!r}: {d.reason}")
+    report = paths.CACHE_DIR / "speech_scan_dropped.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(
+        json.dumps(
+            {cid: [vars(d) for d in items] for cid, items in all_dropped.items()},
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"  (list kept in {report})")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -537,6 +579,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     paths.ensure_dirs()
 
+    speech_ledger: dict[str, list[models.ScannedCue]] | None = None
     if args.scan_speech:
         from faster_whisper import WhisperModel
 
@@ -546,6 +589,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
         tmp_wav = paths.CACHE_DIR / "tmp_ingest_speech.wav"
+        # The ledger records what scans produced, so that a rescan does not bring back a cue
+        # that the user or an agent removed. --force starts over.
+        ledger = {} if args.force else models.load_speech_scan()
+        all_dropped: dict[str, list[speech_scan.Dropped]] = {}
         n_speech = 0
         for idx, (cid, tech) in enumerate(technical.items(), start=1):
             vf, has_audio = clip_abs_paths.get(cid, (None, False))
@@ -556,24 +603,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tech.has_speech_raw = True
                 n_speech += 1
                 continue
-            cues = _scan_clip_speech(
+            cues, dropped = _scan_clip_speech(
                 whisper_model, vf, cid, tech.src_dur, args.language, tmp_wav
             )
-            if cues:
-                subtitles_source[cid] = cues
-                tech.has_speech_raw = True
-                n_speech += 1
+            merged = speech_scan.merge_rescan(cid, existing_cues, ledger.get(cid), cues)
+            ledger[cid] = merged.ledger
+            if merged.cues:
+                subtitles_source[cid] = merged.cues
             else:
-                tech.has_speech_raw = False
+                subtitles_source.pop(cid, None)
+            tech.has_speech_raw = bool(merged.cues)
+            n_speech += int(bool(merged.cues))
+            if dropped:
+                all_dropped[cid] = dropped
+            notes = []
+            if dropped:
+                notes.append(f"{len(dropped)} dropped as likely hallucination")
+            if merged.kept_removed:
+                notes.append(f"{merged.kept_removed} removed earlier, not brought back")
             print(
-                f"  [{idx:3d}/{len(technical)}] {cid} ({tech.filename}): {len(cues)} cue(s)",
+                f"  [{idx:3d}/{len(technical)}] {cid} ({tech.filename}): {len(merged.cues)} cue(s)"
+                + (f" ({'; '.join(notes)})" if notes else ""),
                 flush=True,
             )
         print(f"Speech scan complete: {n_speech}/{len(technical)} clip(s) with detected speech.")
+        _report_dropped(all_dropped)
+        speech_ledger = ledger
 
     tech_path = models.save_technical(technical)
     ed_path = models.save_editorial(editorial)
     sub_path = models.save_subtitles_source(subtitles_source)
+    if speech_ledger is not None:
+        models.save_speech_scan(speech_ledger)
 
     print(f"Ingested {len(technical)} clip(s) across {len(unique_dates)} day(s):")
     print(f"  - {tech_path}")

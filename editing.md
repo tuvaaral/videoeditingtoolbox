@@ -128,6 +128,16 @@ Use `--dry-run` first to check camera detection and day grouping. Re-run the com
 
 The recording time comes from the file name, then the QuickTime `creationdate` tag, then `creation_time`, then the file's modification time.
 
+#### The speech scan: hallucination filter and rescans
+Whisper invents text on silence, music and wind. `--scan-speech` drops the typical false cues before they reach `library/subtitles_source.json` and prints each one with its reason (the list is also kept in `cache/speech_scan_dropped.json`):
+- stock phrases ("Thank you for watching", "Subtitles by the Amara.org community", "Kiitos kun katsoit" and similar in other languages), unless they are part of a longer real sentence;
+- the same text three times in a row (the first is kept), and loops such as "no no no no no no no no";
+- very low speech probability (`no_speech_prob` ≥ 0.85, or ≥ 0.6 together with a doubtful transcript), a very unsure transcript (`avg_logprob` ≤ -1.7) and Whisper's own gibberish limit (compression ratio above 2.4);
+- far more text than the cue's length allows (over 25 characters per second), and long text (80+ characters) in noise.
+Cues with status `verified` are never dropped.
+
+A rescan is a merge. Cues that are already in the library are kept exactly as they are (edited text, status, timing). `library/speech_scan.json` is a ledger of everything earlier scans produced: a ledger cue that is no longer in `subtitles_source.json` was removed by the user or an agent, and a rescan does not bring it back. A library from before the ledger keeps its cues and gets no new ones until `--force`, which starts over. Clips with a `verified` or `aligned` cue are still not scanned again.
+
 ### Phase 2 — 1 fps Visual Vetting (Critical for Quality)
 Never cut blind from filenames or Whisper transcripts alone. Generate per-day contact sheets and 1 fps HLG-tonemapped vetting strips:
 
